@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+import io
 import logging
 import queue
 import threading
@@ -60,6 +61,9 @@ class AivoVoice:
         self._last_spoken_end_ts: float = 0.0
         self._active_voice_name: str = GEMINI_INDIAN_MALE_VOICE
         self._diagnostics_log: deque[dict[str, Any]] = deque(maxlen=40)
+        self._response_latencies_ms: deque[float] = deque(maxlen=50)
+        self._barge_in_latencies_ms: deque[float] = deque(maxlen=50)
+        self._last_turn_prompt_ts: float = 0.0
 
     def configure_tools(self, declarations: list[dict[str, Any]], executor: ToolExecutorCallback) -> None:
         self._tool_declarations = declarations
@@ -104,6 +108,7 @@ class AivoVoice:
         import sounddevice as sd
 
         stream = None
+        last_level_emit = 0.0
         try:
             stream = sd.OutputStream(samplerate=self.output_sample_rate, channels=1, dtype="float32")
             stream.start()
@@ -116,9 +121,12 @@ class AivoVoice:
                 self.speaking = True
                 rms = float(np.sqrt(np.mean(np.square(chunk))))
                 self.tts_level = round(min(1.0, rms * 5.0), 3)
-                self._emit_state_threadsafe(
-                    {"type": "audio_level", "mic_level": self.mic_level, "tts_level": self.tts_level, "speaking": True}
-                )
+                now = time.time()
+                if (now - last_level_emit) >= 0.075:
+                    last_level_emit = now
+                    self._emit_state_threadsafe(
+                        {"type": "audio_level", "mic_level": self.mic_level, "tts_level": self.tts_level, "speaking": True}
+                    )
                 if livekit_bridge.connected and self._loop and not self._loop.is_closed():
                     asyncio.run_coroutine_threadsafe(
                         livekit_bridge.publish_pcm_int16(chunk, self.output_sample_rate, is_tts=True),
@@ -148,7 +156,7 @@ class AivoVoice:
             return
         self._ensure_player_thread()
         pcm_f32 = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-        block = int(self.output_sample_rate * 0.04)  # 40ms chunks for responsive barge-in & orb
+        block = int(self.output_sample_rate * 0.02)  # 20ms chunks for ultra-low-latency streaming & barge-in
         for i in range(0, len(pcm_f32), block):
             self._audio_out_q.put(pcm_f32[i : i + block])
 
@@ -178,11 +186,10 @@ class AivoVoice:
             ),
             tools=tools_list,
             system_instruction=(
-                "You are Aivo, a fast, helpful Indian male virtual operator on Windows. "
-                "You speak naturally with a warm Indian accent and understand English, Hindi, Hinglish, and Marathi. "
-                "When the user asks you to perform a computer action (open apps, type text, search files, browse web, check system), "
-                "ALWAYS call the appropriate tool and then give a brief spoken confirmation of the real result. "
-                "For general questions or greetings, answer concisely in 1-2 sentences."
+                "You are Aivo, a fast, natural Indian male virtual operator on Windows. "
+                "Keep replies ultra-concise (1-2 short sentences), warm, and conversational in English, Hindi, Hinglish, or Marathi. "
+                "Never repeat greetings on every turn. "
+                "For computer actions, call the appropriate tool immediately and confirm the verified result briefly."
             ),
         )
 
@@ -233,8 +240,44 @@ class AivoVoice:
                             break
             except Exception as exc:
                 self._last_tts_error = str(exc)
-                self.record_diagnostic("TTS_ERROR", str(exc))
-                logger.error("Gemini Live TTS error: %s", exc)
+                self.record_diagnostic("TTS_FALLBACK", f"Gemini Live quota/error -> neural Indian fallback: {exc}")
+                logger.warning("Gemini Live TTS unavailable (%s); using neural Indian fallback", exc)
+                await self._speak_neural_fallback(cleaned, t0)
+
+    async def _speak_neural_fallback(self, text: str, t0: float) -> None:
+        """Automatic free-first neural Indian male fallback when Gemini Live quota is exhausted."""
+        import av
+        import edge_tts
+
+        try:
+            comm = edge_tts.Communicate(text, "hi-IN-MadhurNeural", rate="+0%", pitch="-2Hz")
+            mp3_buf = io.BytesIO()
+            async for ch in comm.stream():
+                if self._barge_in_event.is_set():
+                    return
+                if ch["type"] == "audio":
+                    mp3_buf.write(ch["data"])
+            mp3_buf.seek(0)
+            container = av.open(mp3_buf, format="mp3")
+            resampler = av.AudioResampler(format="flt", layout="mono", rate=self.output_sample_rate)
+            pcm_parts: list[np.ndarray] = []
+            for frame in container.decode(audio=0):
+                for r in resampler.resample(frame):
+                    pcm_parts.append(r.to_ndarray().reshape(-1).astype("float32"))
+            container.close()
+            if pcm_parts and not self._barge_in_event.is_set():
+                first_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                self._last_tts_latency_ms = first_ms
+                self._response_latencies_ms.append(first_ms)
+                self.record_diagnostic("TTS", "Neural Indian fallback (hi-IN-MadhurNeural)", first_ms)
+                self._ensure_player_thread()
+                pcm = np.concatenate(pcm_parts)
+                block = int(self.output_sample_rate * 0.02)
+                for i in range(0, len(pcm), block):
+                    self._audio_out_q.put(pcm[i : i + block])
+        except Exception as fb_exc:
+            self._last_tts_error = str(fb_exc)
+            logger.error("Neural fallback TTS failed: %s", fb_exc)
 
         if async_mode:
             if self._loop and not self._loop.is_closed():
@@ -324,6 +367,7 @@ class AivoVoice:
         self._last_spoken_end_ts = time.time()
         latency = round((time.perf_counter() - t0) * 1000.0, 2)
         self._last_barge_in_ms = latency
+        self._barge_in_latencies_ms.append(latency)
         self.record_diagnostic("BARGE_IN", "Speech interrupted", latency)
         self._emit_state_threadsafe({"type": "voice_state", "speaking": False, "tts_level": 0.0, "interrupted": True})
         return latency
@@ -415,6 +459,7 @@ class AivoVoice:
 
                     async def send_mic_task() -> None:
                         last_emit = 0.0
+                        barge_frames = 0
                         with sd.InputStream(
                             samplerate=self.sample_rate,
                             channels=1,
@@ -431,7 +476,7 @@ class AivoVoice:
                                 rms = float(np.sqrt(np.mean(np.square(frame))))
                                 self.mic_level = round(min(1.0, rms * 12.0), 3)
                                 now = time.time()
-                                if (now - last_emit) > 0.06 and self._on_state:
+                                if (now - last_emit) > 0.075 and self._on_state:
                                     last_emit = now
                                     await self._on_state(
                                         {
@@ -445,9 +490,21 @@ class AivoVoice:
                                 if livekit_bridge.connected:
                                     await livekit_bridge.publish_pcm_int16(frame, self.sample_rate, is_tts=False)
 
-                                # Echo guard while AIVO is speaking: only forward strong human barge-in
-                                if self.speaking and rms < max(0.045, self.tts_level * 0.25):
-                                    continue
+                                # Echo guard + immediate local barge-in when human speech exceeds speaker echo
+                                if self.speaking:
+                                    if rms >= max(0.045, self.tts_level * 0.28):
+                                        barge_frames += 1
+                                        if barge_frames >= 2:
+                                            barge_frames = 0
+                                            self.interrupt_speech()
+                                    else:
+                                        barge_frames = 0
+                                        continue
+                                else:
+                                    barge_frames = 0
+
+                                if rms >= 0.018:
+                                    self._last_turn_prompt_ts = time.perf_counter()
 
                                 pcm_i16 = (np.clip(frame, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
                                 await session.send_realtime_input(
@@ -493,6 +550,12 @@ class AivoVoice:
                                     self._barge_in_event.clear()
                                     for p in sc.model_turn.parts:
                                         if p.inline_data and p.inline_data.data:
+                                            if self._last_turn_prompt_ts > 0:
+                                                first_ms = round((time.perf_counter() - self._last_turn_prompt_ts) * 1000.0, 2)
+                                                self._last_tts_latency_ms = first_ms
+                                                self._response_latencies_ms.append(first_ms)
+                                                self.record_diagnostic("FIRST_AUDIO", "Streamed response", first_ms)
+                                                self._last_turn_prompt_ts = 0.0
                                             self._enqueue_pcm_bytes(p.inline_data.data)
                                 if sc.turn_complete:
                                     self._emit_state_threadsafe({"type": "orb_state", "state": "listening", "status_text": "Listening..."})
@@ -507,6 +570,16 @@ class AivoVoice:
                 await asyncio.sleep(2.0)
             finally:
                 self._live_session = None
+
+    def get_latency_percentiles(self) -> dict[str, float]:
+        if not self._response_latencies_ms:
+            return {"p50_ms": 0.0, "p95_ms": 0.0, "samples": 0}
+        arr = np.array(self._response_latencies_ms, dtype=np.float64)
+        return {
+            "p50_ms": round(float(np.percentile(arr, 50)), 2),
+            "p95_ms": round(float(np.percentile(arr, 95)), 2),
+            "samples": len(arr),
+        }
 
     def get_status(self) -> dict[str, Any]:
         return {
@@ -525,6 +598,7 @@ class AivoVoice:
             "last_barge_in_ms": self._last_barge_in_ms,
             "last_tts_latency_ms": self._last_tts_latency_ms,
             "last_stt_latency_ms": self._last_stt_latency_ms,
+            "latency_percentiles": self.get_latency_percentiles(),
             "last_mic_error": self._last_mic_error,
             "last_tts_error": self._last_tts_error,
         }

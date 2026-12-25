@@ -1,20 +1,17 @@
 # AIVO AI — Project Status
 
 **Last Updated:** 2026-12-26  
-**Current Phase:** Phase 7.5 — Real-Time Performance Optimization Complete
+**Current Phase:** Phase 7.6 — Ultra-Low-Latency Streaming & Quota Fallback Complete
 
 ## Completed
-- [x] **Persistent Connections & Speed-Aware ModelRouter (`backend/core/model_router/router.py`):**
-  - Reuses a persistent `httpx.AsyncClient` pool, tracks rolling `avg_latency_ms` per provider, and routes `prefer_fast=True` conversational queries dynamically by lowest measured latency.
-- [x] **Voice Engine Optimization (`backend/engines/aivo_voice/voice.py`):**
-  - Persistent `genai.Client` + active `_live_session` reuse in `speak()` (eliminating ~1.5s WebSocket handshake overhead during active listening).
-  - Detailed `[PERF]` stage latency logging to terminal & `GET /api/voice/diagnostics`.
-- [x] **Adaptive WebGL Orb (`apps/desktop/src/components/AivoOrb.tsx`):**
-  - Adaptive frame pacing (~30 FPS when idle/muted, full 60 FPS when listening/speaking/thinking/executing), pausing when hidden.
-- [x] **Before/After Benchmarks (`scripts/benchmark_phase7_5.py`):**
-  - `open Chrome`: **837.63 ms** (vs `10,898.92 ms` before — **13x faster**)
-  - `barge-in`: **0.16 ms**
-  - `CPU 17.7% | RAM 71.6% | GPU VRAM 0 MB`
+- [x] **20 ms Audio Streaming & Throttled Telemetry (`backend/engines/aivo_voice/voice.py`):**
+  - Switched playback to 20 ms PCM chunks (`480` samples at 24 kHz) with 75 ms WebSocket `audio_level` throttling, `P50`/`P95` latency tracking (`get_latency_percentiles()`), and 2-frame echo-gated local barge-in.
+- [x] **Automatic Neural Indian Fallback on Gemini Live Quota:**
+  - When `gemini-live-1` hits its Free-Tier 20 RPD quota (`1011 You exceeded your current quota`), `AivoVoice` automatically falls back to neural Indian male `hi-IN-MadhurNeural` (`edge-tts`) without falling back to robotic SAPI5.
+- [x] **C: Drive Protection (`pyproject.toml`):**
+  - Redirected `pytest` temp directory to `D:\AVIO AI\.cache\pytest_tmp` after `C:\AppData\Local\Temp` hit `WinError 112` (disk full).
+- [x] **Regression & Build:** `pytest -q` **21 passed in 21.04s**, `vite build` **PASS**.
 
-## Remaining Limitations
-- Physical spoken-audio microphone tests (English, Hindi, Hinglish, Marathi) remain **BLOCKED** for headless automation until a human speaks into the physical microphone.
+## Remaining Limitations & Blockers
+- **Gemini Live Free-Tier Daily Quota (`20` RPD):** Exhausted during repeated automated runs (`1011 You exceeded your current quota`); resets daily, with neural `hi-IN-MadhurNeural` fallback active in the meantime.
+- **Physical Spoken-Audio Microphone Conversations:** **BLOCKED** for headless automation until manually tested by a human speaker.
