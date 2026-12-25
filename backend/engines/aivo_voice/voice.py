@@ -1,8 +1,9 @@
-"""Aivo Voice: Consistent Indian Male Voice (Prabhat/Madhur/Manohar), Sentence-Chunked Streaming TTS, LiveKit, and STT."""
+"""Aivo Voice: Single Consistent Indian Male Voice (Madhur), Pre-Roll Buffer, Echo Guard, LiveKit, and Diagnostics."""
 
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import difflib
 import io
 import logging
@@ -27,12 +28,8 @@ os.environ.setdefault("HF_HOME", str(BASE_DIR / ".cache" / "huggingface"))
 TranscriptCallback = Callable[[str, str], Awaitable[None]]
 StateCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
-# Locked single consistent Indian Male voice identity per language
-INDIAN_MALE_VOICES = {
-    "en": "en-IN-PrabhatNeural",
-    "hi": "hi-IN-MadhurNeural",
-    "mr": "mr-IN-ManoharNeural",
-}
+# Single consistent Indian Male neural voice identity across English, Hindi, Hinglish, and Marathi
+CONSISTENT_INDIAN_MALE_VOICE = "hi-IN-MadhurNeural"
 
 _HALLUCINATION_PHRASES = {
     "thank you",
@@ -48,13 +45,12 @@ _HALLUCINATION_PHRASES = {
 
 
 def _split_sentences(text: str) -> list[str]:
-    """Split text into short sentences for low-latency streaming TTS synthesis."""
     parts = [p.strip() for p in re.split(r"(?<=[.!?।])\s+", text.strip()) if p.strip()]
     return parts or [text.strip()]
 
 
 class AivoVoice:
-    """Real-time, non-blocking voice pipeline with Indian male neural TTS, LiveKit bridge, and Whisper STT."""
+    """Real-time, non-blocking voice pipeline with one consistent Indian male voice and full diagnostics."""
 
     def __init__(self) -> None:
         self.listening: bool = False
@@ -65,7 +61,6 @@ class AivoVoice:
         self.conversation_window_seconds: float = 30.0
         self.sample_rate: int = 16000
         self.language_hint: Optional[str] = None  # None = auto (EN/HI/Hinglish/MR)
-        self.preferred_sapi_voice: str = "David"  # Male offline fallback
         self.mic_level: float = 0.0
         self.tts_level: float = 0.0
 
@@ -80,8 +75,9 @@ class AivoVoice:
         self._barge_in_event = threading.Event()
         self._last_barge_in_ms: float = 0.0
         self._last_tts_latency_ms: float = 0.0
+        self._last_stt_latency_ms: float = 0.0
         self._last_tts_error: Optional[str] = None
-        self._active_voice_name: str = INDIAN_MALE_VOICES["en"]
+        self._active_voice_name: str = CONSISTENT_INDIAN_MALE_VOICE
 
         self._last_spoken_text: str = ""
         self._last_spoken_end_ts: float = 0.0
@@ -91,6 +87,23 @@ class AivoVoice:
         self._ptt_frames: list[np.ndarray] = []
         self._reconnect_attempts: int = 0
         self._last_mic_error: Optional[str] = None
+        self._diagnostics_log: deque[dict[str, Any]] = deque(maxlen=40)
+
+    def record_diagnostic(self, stage: str, detail: str, latency_ms: Optional[float] = None) -> None:
+        entry: dict[str, Any] = {
+            "ts": round(time.time(), 2),
+            "stage": stage,
+            "detail": detail[:160],
+        }
+        if latency_ms is not None:
+            entry["latency_ms"] = round(latency_ms, 2)
+        self._diagnostics_log.append(entry)
+
+    def get_diagnostics(self) -> dict[str, Any]:
+        return {
+            "status": self.get_status(),
+            "events": list(self._diagnostics_log),
+        }
 
     def set_state_callback(self, cb: Optional[StateCallback], loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
         self._on_state = cb
@@ -101,15 +114,9 @@ class AivoVoice:
         if self._on_state and self._loop and not self._loop.is_closed():
             asyncio.run_coroutine_threadsafe(self._on_state(payload), self._loop)
 
-    def _select_indian_male_voice(self, text: str, language: Optional[str] = None) -> str:
-        lang = (language or self.language_hint or "").lower()
-        if lang.startswith("mr"):
-            return INDIAN_MALE_VOICES["mr"]
-        if lang.startswith("hi"):
-            return INDIAN_MALE_VOICES["hi"]
-        if any("\u0900" <= ch <= "\u097F" for ch in text):
-            return INDIAN_MALE_VOICES["mr"] if (self.language_hint == "mr") else INDIAN_MALE_VOICES["hi"]
-        return INDIAN_MALE_VOICES["en"]
+    def _select_indian_male_voice(self, text: str = "", language: Optional[str] = None) -> str:
+        """Always return the single consistent Indian male voice identity (no random voice switching)."""
+        return CONSISTENT_INDIAN_MALE_VOICE
 
     async def _synthesize_edge_pcm(self, text: str, voice_name: str) -> tuple[np.ndarray, int]:
         import av
@@ -139,7 +146,7 @@ class AivoVoice:
 
         if len(pcm) == 0:
             return
-        block = int(sample_rate * 0.035)  # 35ms frames for snappy barge-in & 30Hz orb reactivity
+        block = int(sample_rate * 0.035)  # 35ms frames
         with sd.OutputStream(samplerate=sample_rate, channels=1, dtype="float32") as stream:
             for idx in range(0, len(pcm), block):
                 if self._barge_in_event.is_set():
@@ -151,38 +158,12 @@ class AivoVoice:
                 self._emit_state_threadsafe(
                     {"type": "audio_level", "mic_level": self.mic_level, "tts_level": self.tts_level, "speaking": True}
                 )
+                if livekit_bridge.connected and self._loop and not self._loop.is_closed():
+                    asyncio.run_coroutine_threadsafe(
+                        livekit_bridge.publish_pcm_int16(chunk, sample_rate, is_tts=True),
+                        self._loop,
+                    )
                 stream.write(chunk.reshape(-1, 1))
-
-    def _speak_sapi5_blocking(self, text: str) -> None:
-        import pythoncom
-        import win32com.client
-
-        pythoncom.CoInitialize()
-        voice = None
-        try:
-            voice = win32com.client.Dispatch("SAPI.SpVoice")
-            for v in voice.GetVoices():
-                if self.preferred_sapi_voice.lower() in v.GetDescription().lower():
-                    voice.Voice = v
-                    break
-            voice.Rate = 1
-            voice.Volume = 100
-            voice.Speak(text, 1)
-            phase = 0.0
-            while voice.Status.RunningState == 2:
-                if self._barge_in_event.is_set():
-                    voice.Speak("", 2)
-                    break
-                phase += 0.35
-                self.tts_level = round(0.45 + 0.35 * abs(float(np.sin(phase))), 3)
-                self._emit_state_threadsafe(
-                    {"type": "audio_level", "mic_level": self.mic_level, "tts_level": self.tts_level, "speaking": True}
-                )
-                time.sleep(0.035)
-        finally:
-            if voice is not None:
-                del voice
-            pythoncom.CoUninitialize()
 
     def _ensure_tts_worker(self) -> None:
         if self._tts_thread is not None and self._tts_thread.is_alive():
@@ -213,12 +194,14 @@ class AivoVoice:
                     pcm, sr = asyncio.run(self._synthesize_edge_pcm(sentence, voice_name))
                     if not first_chunk_logged:
                         self._last_tts_latency_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+                        self.record_diagnostic("TTS", f"First audio ({voice_name}): {sentence}", self._last_tts_latency_ms)
                         first_chunk_logged = True
                     if not self._barge_in_event.is_set() and len(pcm) > 0:
                         self._play_pcm_with_barge_in(pcm, sr)
             except Exception as edge_exc:
                 self._last_tts_error = f"Neural TTS error: {edge_exc}"
-                logger.error("Neural Indian TTS failed (robotic SAPI5 fallback removed): %s", edge_exc)
+                self.record_diagnostic("TTS_ERROR", str(edge_exc))
+                logger.error("Neural Indian TTS failed: %s", edge_exc)
             finally:
                 self.speaking = False
                 self.tts_level = 0.0
@@ -259,6 +242,7 @@ class AivoVoice:
             sd.play(np.concatenate([tone1, tone2]).reshape(-1, 1), samplerate=sr)
             sd.wait()
             out_dev = sd.query_devices(sd.default.device[1])["name"] if sd.default.device else "Default"
+            self.record_diagnostic("SPEAKER", f"Chime played on {out_dev}")
             return {"status": "ok", "output_device": out_dev}
         except Exception as exc:
             return {"status": "error", "error": str(exc)}
@@ -270,7 +254,7 @@ class AivoVoice:
             return {
                 "status": "ok",
                 "phrase": phrase,
-                "voice": self._select_indian_male_voice(phrase, "en"),
+                "voice": CONSISTENT_INDIAN_MALE_VOICE,
                 "error": self._last_tts_error,
             }
         except Exception as exc:
@@ -302,6 +286,7 @@ class AivoVoice:
             rec = sd.rec(samples, samplerate=self.sample_rate, channels=1, dtype="float32")
             sd.wait()
             rms = float(np.sqrt(np.mean(np.square(rec))))
+            self.record_diagnostic("MIC", f"Test RMS={rms:.5f}, devices={len(info.get('input_devices', []))}")
             return {
                 "status": "ok",
                 "rms": round(rms, 5),
@@ -324,6 +309,7 @@ class AivoVoice:
         self._last_spoken_end_ts = time.time()
         latency = round((time.perf_counter() - t0) * 1000.0, 2)
         self._last_barge_in_ms = latency
+        self.record_diagnostic("BARGE_IN", "Speech interrupted by user", latency)
         self._emit_state_threadsafe({"type": "voice_state", "speaking": False, "tts_level": 0.0, "interrupted": True})
         return latency
 
@@ -346,6 +332,7 @@ class AivoVoice:
         if stripped_punct in _HALLUCINATION_PHRASES:
             return False, ""
         if self.is_self_echo(cleaned):
+            self.record_diagnostic("ECHO_REJECTED", cleaned)
             return False, ""
 
         now = time.time()
@@ -385,6 +372,7 @@ class AivoVoice:
         self._whisper_model = None
 
     def transcribe_audio(self, audio_f32: np.ndarray) -> tuple[str, str]:
+        t0 = time.perf_counter()
         model = self.load_whisper("base")
         segments, info = model.transcribe(
             audio_f32,
@@ -403,7 +391,12 @@ class AivoVoice:
             txt = seg.text.strip()
             if txt and txt.lower().strip(" .!?") not in _HALLUCINATION_PHRASES:
                 valid_parts.append(txt)
-        return " ".join(valid_parts).strip(), getattr(info, "language", "unknown")
+        text = " ".join(valid_parts).strip()
+        lang = getattr(info, "language", "unknown")
+        self._last_stt_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if text:
+            self.record_diagnostic("STT", f"[{lang}] {text}", self._last_stt_latency_ms)
+        return text, lang
 
     def start_push_to_talk(self) -> dict[str, Any]:
         self._ptt_frames.clear()
@@ -438,7 +431,8 @@ class AivoVoice:
         self.muted = False
         self._reconnect_attempts = 0
         if livekit_bridge.is_configured() and not livekit_bridge.connected:
-            await livekit_bridge.connect(on_event=self._on_state)
+            lk_res = await livekit_bridge.connect(on_event=self._on_state)
+            self.record_diagnostic("LIVEKIT", f"Room {lk_res.get('status')}", lk_res.get("connect_latency_ms"))
         self._listen_task = asyncio.create_task(self._mic_loop())
         self._emit_state_threadsafe({"type": "voice_state", "listening": True, "muted": False})
         return {
@@ -463,6 +457,7 @@ class AivoVoice:
 
         loop = asyncio.get_running_loop()
         chunk_samples = int(self.sample_rate * 0.08)  # 80ms
+        pre_roll: deque[np.ndarray] = deque(maxlen=5)  # 400ms pre-roll prevents clipped first words
         speech_buffer: list[np.ndarray] = []
         silence_frames = 0
         in_speech = False
@@ -508,7 +503,7 @@ class AivoVoice:
                             continue
 
                         if livekit_bridge.connected:
-                            await livekit_bridge.publish_pcm_int16(frame, self.sample_rate)
+                            await livekit_bridge.publish_pcm_int16(frame, self.sample_rate, is_tts=False)
 
                         if (time.time() - self._last_spoken_end_ts) < 0.50:
                             continue
@@ -527,12 +522,18 @@ class AivoVoice:
                                 }
                             )
 
-                        threshold = max(0.040, noise_floor * 3.2) if self.speaking else max(0.018, noise_floor * 2.4)
+                        threshold = (
+                            max(0.045, noise_floor * 3.2, self.tts_level * 0.25)
+                            if self.speaking
+                            else max(0.018, noise_floor * 2.4)
+                        )
 
                         if rms > threshold:
                             consecutive_loud += 1
                             if not in_speech and (not self.speaking or consecutive_loud >= 2):
                                 in_speech = True
+                                speech_buffer.extend(pre_roll)
+                                pre_roll.clear()
                                 if self.speaking:
                                     self.interrupt_speech()
                             silence_frames = 0
@@ -554,12 +555,14 @@ class AivoVoice:
                                         if accepted and cleaned and self._on_transcript:
                                             await self._on_transcript(cleaned, lang)
                             else:
+                                pre_roll.append(frame)
                                 noise_floor = 0.95 * noise_floor + 0.05 * min(rms, 0.025)
             except asyncio.CancelledError:
                 return
             except Exception as exc:
                 self._reconnect_attempts += 1
                 self._last_mic_error = str(exc)
+                self.record_diagnostic("MIC_ERROR", str(exc))
                 logger.warning("Microphone disconnected/error (attempt %d): %s", self._reconnect_attempts, exc)
                 if self._reconnect_attempts >= 5:
                     self.listening = False
@@ -583,6 +586,7 @@ class AivoVoice:
             "livekit": livekit_bridge.get_status(),
             "last_barge_in_ms": self._last_barge_in_ms,
             "last_tts_latency_ms": self._last_tts_latency_ms,
+            "last_stt_latency_ms": self._last_stt_latency_ms,
             "last_mic_error": self._last_mic_error,
             "last_tts_error": self._last_tts_error,
         }

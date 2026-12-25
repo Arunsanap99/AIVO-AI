@@ -244,6 +244,11 @@ async def voice_status() -> dict[str, Any]:
     return aivo_voice.get_status()
 
 
+@app.get("/api/voice/diagnostics")
+async def voice_diagnostics() -> dict[str, Any]:
+    return aivo_voice.get_diagnostics()
+
+
 @app.post("/api/voice/listen/start")
 async def voice_listen_start() -> dict[str, Any]:
     aivo_core.voice_feedback_enabled = True

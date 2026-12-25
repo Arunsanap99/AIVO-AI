@@ -6,9 +6,10 @@
 
 | Metric | Target | Measured | Phase | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| Full `pytest` Suite (21 tests) | Pass | **21 passed in 26.29s** | Final | SQLite WAL + LiveKit + Indian Male voice |
-| Desktop UI Production Build (`vite build`) | Pass | **48.47 s** (under load) | WebGL Orb | `255.34 kB` JS (`78.80 kB` gzip) |
-| LiveKit Cloud Connect (`wss://skillverse-t037rflc.livekit.cloud`) | Pass | **727.28 ms** (warm) | LiveKit | `track_published: True` |
+| Full `pytest` Suite (21 tests) | Pass | **21 passed in 24.96s** | Final | SQLite WAL + LiveKit + Indian Male voice |
+| Desktop UI Production Build (`vite build`) | Pass | **2.61 s** | WebGL Orb | `256.72 kB` JS (`79.15 kB` gzip) |
+| LiveKit Cloud Connect (`wss://skillverse-t037rflc.livekit.cloud`) | Pass | **727.28 – 2,072.37 ms** | LiveKit | Bidirectional `aivo-mic` + `aivo-tts` tracks |
+| TTS First-Audio Latency (`hi-IN-MadhurNeural`) | - | **1,569.88 ms** | Voice | Short sentence chunking (`Hey!`) |
 | Fast Native Command (`open Chrome`) | < 1.0 s | **942.65 ms** | E2E | 0 LLM tokens |
 | Multi-Step Notepad + UIA Typing | - | **8,168.14 ms** | E2E | Live Gemini + UIA |
 | Playwright Multi-Step Web Interaction | - | **7,744.51 ms** | E2E | `example.com` -> `iana.org` |

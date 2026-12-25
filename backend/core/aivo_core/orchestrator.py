@@ -169,6 +169,7 @@ class AivoCore:
                 )
                 resp = await model_router.generate(cleaned, system_instruction=sys_prompt)
                 reply = resp.text.strip()
+                aivo_voice.record_diagnostic("AI", f"{resp.provider} ({resp.model}): {reply}", resp.latency_ms)
                 await self._save_conversation("assistant", reply, language)
                 if speak_reply and self.voice_feedback_enabled:
                     aivo_voice.speak(reply[:280], language=language)
@@ -532,6 +533,7 @@ class AivoCore:
                     f"Running {tc.name}({json.dumps(redact_sensitive_fields(tc.arguments))})",
                 )
                 result = await self._execute_tool_with_recovery(task_id, tc.name, tc.arguments)
+                aivo_voice.record_diagnostic("TOOL", f"{tc.name} -> {str(result)[:80]}")
 
                 await self._record_event(
                     task_id,

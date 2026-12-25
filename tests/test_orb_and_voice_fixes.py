@@ -79,10 +79,15 @@ def test_indian_male_voice_selection_and_livekit_token() -> None:
     from backend.engines.aivo_voice.livekit_bridge import livekit_bridge
 
     voice = AivoVoice()
-    assert voice._select_indian_male_voice("Hello!", "en") == "en-IN-PrabhatNeural"
+    assert voice._select_indian_male_voice("Hello!", "en") == "hi-IN-MadhurNeural"
     assert voice._select_indian_male_voice("नमस्ते", "hi") == "hi-IN-MadhurNeural"
-    assert voice._select_indian_male_voice("नमस्कार", "mr") == "mr-IN-ManoharNeural"
+    assert voice._select_indian_male_voice("नमस्कार", "mr") == "hi-IN-MadhurNeural"
 
     if livekit_bridge.is_configured():
         jwt = livekit_bridge.create_token()
         assert isinstance(jwt, str) and len(jwt) > 20
+
+    with TestClient(app) as client:
+        d_res = client.get("/api/voice/diagnostics")
+        assert d_res.status_code == 200
+        assert "events" in d_res.json()

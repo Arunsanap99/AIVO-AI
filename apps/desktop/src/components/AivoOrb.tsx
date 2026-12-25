@@ -85,16 +85,20 @@ void main() {
     return;
   }
 
-  // 3D Sphere normal + Fresnel rim + internal fluid plasma
-  float z = sqrt(max(0.001, radius * radius - dist * dist * 0.82));
+  // 3D Sphere normal + Fresnel rim + volumetric fluid caustics
+  float z = sqrt(max(0.001, radius * radius - dist * dist * 0.80));
   vec3 normal = normalize(vec3(uv, z));
-  float fresnel = pow(1.0 - max(dot(normal, vec3(0.0, 0.0, 1.0)), 0.0), 2.2);
+  float fresnel = pow(1.0 - max(dot(normal, vec3(0.0, 0.0, 1.0)), 0.0), 2.1);
 
-  float fluid = fbm(normal.xy * 3.1 + vec2(u_time * 0.55, -u_time * 0.4) + n1 * 1.2);
-  vec3 deepBlue = vec3(0.07, 0.22, 0.55);
-  vec3 coreCol = mix(deepBlue, u_secondary, smoothstep(0.25, 0.7, fluid));
-  coreCol = mix(coreCol, u_primary, smoothstep(0.45, 0.88, n2 + u_amp * 0.35));
-  coreCol += u_primary * fresnel * (1.1 + u_amp * 0.8);
+  float fluid1 = fbm(normal.xy * 3.2 + vec2(u_time * 0.55, -u_time * 0.42) + n1 * 1.25);
+  float fluid2 = fbm(normal.xy * 5.0 - vec2(u_time * 0.38, u_time * 0.62) + fluid1 * 0.8);
+  float caustic = smoothstep(0.42, 0.78, fluid1 * 0.6 + fluid2 * 0.55);
+
+  vec3 deepCobalt = vec3(0.05, 0.19, 0.52);
+  vec3 coreCol = mix(deepCobalt, u_secondary, smoothstep(0.20, 0.68, fluid1));
+  coreCol = mix(coreCol, u_primary, clamp(caustic + u_amp * 0.32, 0.0, 1.0));
+  coreCol += u_primary * fresnel * (1.25 + u_amp * 0.9);
+  coreCol += vec3(0.18, 0.92, 0.78) * pow(caustic, 2.0) * (0.35 + u_amp * 0.45);
 
   // Specular highlight for 3D glass depth
   vec3 lightDir = normalize(vec3(-0.4, 0.55, 0.75));

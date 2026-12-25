@@ -43,6 +43,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [selectedProvider, setSelectedProvider] = useState('gemini')
   const [providerTestResult, setProviderTestResult] = useState<Record<string, string>>({})
   const [cleanupMsg, setCleanupMsg] = useState('')
+  const [pipelineDiag, setPipelineDiag] = useState<Array<{ ts: number; stage: string; detail: string; latency_ms?: number }>>([])
 
   if (!open) return null
 
@@ -136,6 +137,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     const data = await res.json()
     setCleanupMsg(`Cleaned ${data.removed_files} disposable files (${data.freed_mb} MB freed)`)
     onRefresh()
+  }
+
+  const refreshPipelineDiag = async () => {
+    const res = await fetch(`${API_BASE}/api/voice/diagnostics`)
+    if (res.ok) {
+      const data = await res.json()
+      setPipelineDiag((data.events || []).slice(-12).reverse())
+    }
   }
 
   return (
@@ -399,6 +408,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               ) : (
                 <p className="text-zinc-500">Diagnostics unavailable.</p>
               )}
+              <div className="p-3 rounded-xl bg-white/5 border border-white/10 space-y-2">
+                <div className="flex items-center justify-between">
+                  <p className="font-medium">Live Audio & Action Pipeline</p>
+                  <button
+                    onClick={refreshPipelineDiag}
+                    className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 cursor-pointer"
+                  >
+                    Refresh Trace
+                  </button>
+                </div>
+                <div className="space-y-1 max-h-36 overflow-y-auto text-[11px]">
+                  {pipelineDiag.length === 0 && (
+                    <p className="text-zinc-500">Click Refresh Trace to inspect Mic / STT / AI / Tool / TTS / LiveKit events.</p>
+                  )}
+                  {pipelineDiag.map((ev, idx) => (
+                    <div key={idx} className="flex items-center justify-between gap-2 text-zinc-300">
+                      <span className="truncate">
+                        <strong className="text-[#00D6A0] mr-1.5">[{ev.stage}]</strong>
+                        {ev.detail}
+                      </span>
+                      {ev.latency_ms !== undefined && (
+                        <span className="text-zinc-500 shrink-0">{ev.latency_ms} ms</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+
               <div className="flex items-center justify-between p-3 rounded-xl bg-white/5 border border-white/10">
                 <div>
                   <p className="font-medium">Disposable Cache Cleanup</p>

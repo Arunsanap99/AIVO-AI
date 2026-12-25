@@ -1,4 +1,4 @@
-"""LiveKit Real-Time Audio Room Bridge for AIVO AI."""
+"""LiveKit Real-Time Bidirectional Audio Bridge for AIVO AI."""
 
 from __future__ import annotations
 
@@ -14,23 +14,28 @@ from backend.security.credentials import get_api_key
 logger = logging.getLogger("aivo.voice.livekit")
 
 EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
+RemoteAudioCallback = Callable[[np.ndarray, int], Awaitable[None]]
 
 
 class LiveKitBridge:
-    """Manages LiveKit Cloud/Server room lifecycle, token minting, audio publishing, and track subscription."""
+    """Manages LiveKit room lifecycle, mic + TTS track publishing, and remote audio subscription."""
 
     def __init__(self) -> None:
         self.room: Any = None
         self.connected: bool = False
         self.room_name: str = "aivo-operator-room"
         self.identity: str = "aivo-desktop-agent"
-        self.audio_source: Any = None
-        self.audio_track: Any = None
+        self.mic_source: Any = None
+        self.tts_source: Any = None
         self.last_error: Optional[str] = None
         self.connect_latency_ms: float = 0.0
         self.remote_participants: int = 0
-        self.published_frames: int = 0
+        self.mic_published_frames: int = 0
+        self.tts_published_frames: int = 0
+        self.remote_audio_frames: int = 0
         self._on_event: Optional[EventCallback] = None
+        self._on_remote_audio: Optional[RemoteAudioCallback] = None
+        self._sub_tasks: list[asyncio.Task[Any]] = []
 
     def is_configured(self) -> bool:
         return bool(
@@ -62,7 +67,12 @@ class LiveKitBridge:
         )
         return token.to_jwt()
 
-    async def connect(self, room_name: Optional[str] = None, on_event: Optional[EventCallback] = None) -> dict[str, Any]:
+    async def connect(
+        self,
+        room_name: Optional[str] = None,
+        on_event: Optional[EventCallback] = None,
+        on_remote_audio: Optional[RemoteAudioCallback] = None,
+    ) -> dict[str, Any]:
         if not self.is_configured():
             self.last_error = "LiveKit credentials not configured"
             return {"status": "error", "error": self.last_error}
@@ -72,6 +82,7 @@ class LiveKitBridge:
         from livekit import rtc
 
         self._on_event = on_event
+        self._on_remote_audio = on_remote_audio
         if room_name:
             self.room_name = room_name
 
@@ -106,6 +117,12 @@ class LiveKitBridge:
                         "participant": participant.identity,
                     }
                 )
+                if getattr(track, "kind", None) == rtc.TrackKind.KIND_AUDIO:
+                    try:
+                        loop = asyncio.get_running_loop()
+                        self._sub_tasks.append(loop.create_task(self._consume_remote_audio(track)))
+                    except RuntimeError:
+                        pass
 
             await room.connect(url, jwt)
             self.room = room
@@ -113,17 +130,21 @@ class LiveKitBridge:
             self.last_error = None
             self.connect_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
-            # Publish 16 kHz mono microphone/assistant audio track
-            self.audio_source = rtc.AudioSource(16000, 1)
-            self.audio_track = rtc.LocalAudioTrack.create_audio_track("aivo-mic", self.audio_source)
-            await room.local_participant.publish_track(self.audio_track)
+            # Publish bidirectional tracks: 16 kHz mic input + 24 kHz assistant TTS output
+            self.mic_source = rtc.AudioSource(16000, 1)
+            mic_track = rtc.LocalAudioTrack.create_audio_track("aivo-mic", self.mic_source)
+            await room.local_participant.publish_track(mic_track)
+
+            self.tts_source = rtc.AudioSource(24000, 1)
+            tts_track = rtc.LocalAudioTrack.create_audio_track("aivo-tts", self.tts_source)
+            await room.local_participant.publish_track(tts_track)
 
             return {
                 "status": "connected",
                 "room": self.room_name,
                 "url": url,
                 "connect_latency_ms": self.connect_latency_ms,
-                "track_published": True,
+                "tracks_published": ["aivo-mic", "aivo-tts"],
             }
         except Exception as exc:
             self.connected = False
@@ -131,9 +152,26 @@ class LiveKitBridge:
             logger.error("LiveKit connect failed: %s", exc)
             return {"status": "error", "error": self.last_error}
 
-    async def publish_pcm_int16(self, pcm_f32: np.ndarray, sample_rate: int = 16000) -> None:
-        """Forward microphone or assistant audio frame to the connected LiveKit room."""
-        if not self.connected or self.audio_source is None or len(pcm_f32) == 0:
+    async def _consume_remote_audio(self, track: Any) -> None:
+        from livekit import rtc
+
+        try:
+            stream = rtc.AudioStream(track, sample_rate=16000, num_channels=1)
+            async for event in stream:
+                self.remote_audio_frames += 1
+                if self._on_remote_audio:
+                    pcm_i16 = np.frombuffer(event.frame.data, dtype=np.int16)
+                    pcm_f32 = (pcm_i16.astype(np.float32)) / 32768.0
+                    await self._on_remote_audio(pcm_f32, 16000)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.warning("Remote audio stream ended: %s", exc)
+
+    async def publish_pcm_int16(self, pcm_f32: np.ndarray, sample_rate: int = 16000, is_tts: bool = False) -> None:
+        """Forward mic or TTS audio frame into the connected LiveKit room."""
+        source = self.tts_source if is_tts else self.mic_source
+        if not self.connected or source is None or len(pcm_f32) == 0:
             return
         from livekit import rtc
 
@@ -145,8 +183,11 @@ class LiveKitBridge:
             num_channels=1,
             samples_per_channel=len(pcm_i16),
         )
-        await self.audio_source.capture_frame(frame)
-        self.published_frames += 1
+        await source.capture_frame(frame)
+        if is_tts:
+            self.tts_published_frames += 1
+        else:
+            self.mic_published_frames += 1
 
     def _dispatch_event(self, payload: dict[str, Any]) -> None:
         if self._on_event:
@@ -157,14 +198,18 @@ class LiveKitBridge:
                 pass
 
     async def disconnect(self) -> dict[str, Any]:
+        for t in self._sub_tasks:
+            if not t.done():
+                t.cancel()
+        self._sub_tasks.clear()
         if self.room is not None:
             try:
                 await self.room.disconnect()
             except Exception:
                 pass
         self.room = None
-        self.audio_source = None
-        self.audio_track = None
+        self.mic_source = None
+        self.tts_source = None
         self.connected = False
         return {"status": "disconnected"}
 
@@ -175,7 +220,9 @@ class LiveKitBridge:
             "room": self.room_name,
             "identity": self.identity,
             "connect_latency_ms": self.connect_latency_ms,
-            "published_frames": self.published_frames,
+            "mic_published_frames": self.mic_published_frames,
+            "tts_published_frames": self.tts_published_frames,
+            "remote_audio_frames": self.remote_audio_frames,
             "remote_participants": self.remote_participants,
             "last_error": self.last_error,
         }
