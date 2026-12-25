@@ -1,4 +1,4 @@
-"""Aivo Voice: Neural Indian Voices (en-IN, hi-IN, mr-IN), Real PCM Barge-in, SAPI5 Fallback, and STT Filtering."""
+"""Aivo Voice: Consistent Indian Male Voice (Prabhat/Madhur/Manohar), Sentence-Chunked Streaming TTS, LiveKit, and STT."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from typing import Any, Awaitable, Callable, Optional
 import numpy as np
 
 from backend.config import BASE_DIR
+from backend.engines.aivo_voice.livekit_bridge import livekit_bridge
 from backend.security.credentials import get_api_key
 
 logger = logging.getLogger("aivo.voice")
@@ -26,10 +27,11 @@ os.environ.setdefault("HF_HOME", str(BASE_DIR / ".cache" / "huggingface"))
 TranscriptCallback = Callable[[str, str], Awaitable[None]]
 StateCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
-INDIAN_VOICES = {
-    "en": "en-IN-NeerjaNeural",
-    "hi": "hi-IN-SwaraNeural",
-    "mr": "mr-IN-AarohiNeural",
+# Locked single consistent Indian Male voice identity per language
+INDIAN_MALE_VOICES = {
+    "en": "en-IN-PrabhatNeural",
+    "hi": "hi-IN-MadhurNeural",
+    "mr": "mr-IN-ManoharNeural",
 }
 
 _HALLUCINATION_PHRASES = {
@@ -45,8 +47,14 @@ _HALLUCINATION_PHRASES = {
 }
 
 
+def _split_sentences(text: str) -> list[str]:
+    """Split text into short sentences for low-latency streaming TTS synthesis."""
+    parts = [p.strip() for p in re.split(r"(?<=[.!?।])\s+", text.strip()) if p.strip()]
+    return parts or [text.strip()]
+
+
 class AivoVoice:
-    """Real-time, non-blocking voice pipeline with neural Indian TTS, SAPI5 fallback, and Whisper STT."""
+    """Real-time, non-blocking voice pipeline with Indian male neural TTS, LiveKit bridge, and Whisper STT."""
 
     def __init__(self) -> None:
         self.listening: bool = False
@@ -57,7 +65,7 @@ class AivoVoice:
         self.conversation_window_seconds: float = 30.0
         self.sample_rate: int = 16000
         self.language_hint: Optional[str] = None  # None = auto (EN/HI/Hinglish/MR)
-        self.preferred_sapi_voice: str = "Zira"
+        self.preferred_sapi_voice: str = "David"  # Male offline fallback
         self.mic_level: float = 0.0
         self.tts_level: float = 0.0
 
@@ -71,8 +79,9 @@ class AivoVoice:
         self._tts_thread: Optional[threading.Thread] = None
         self._barge_in_event = threading.Event()
         self._last_barge_in_ms: float = 0.0
+        self._last_tts_latency_ms: float = 0.0
         self._last_tts_error: Optional[str] = None
-        self._active_voice_name: str = INDIAN_VOICES["en"]
+        self._active_voice_name: str = INDIAN_MALE_VOICES["en"]
 
         self._last_spoken_text: str = ""
         self._last_spoken_end_ts: float = 0.0
@@ -92,23 +101,21 @@ class AivoVoice:
         if self._on_state and self._loop and not self._loop.is_closed():
             asyncio.run_coroutine_threadsafe(self._on_state(payload), self._loop)
 
-    def _select_indian_voice(self, text: str, language: Optional[str] = None) -> str:
+    def _select_indian_male_voice(self, text: str, language: Optional[str] = None) -> str:
         lang = (language or self.language_hint or "").lower()
         if lang.startswith("mr"):
-            return INDIAN_VOICES["mr"]
+            return INDIAN_MALE_VOICES["mr"]
         if lang.startswith("hi"):
-            return INDIAN_VOICES["hi"]
-        # Auto-detect Devanagari characters for Hindi/Marathi responses
+            return INDIAN_MALE_VOICES["hi"]
         if any("\u0900" <= ch <= "\u097F" for ch in text):
-            return INDIAN_VOICES["mr"] if (self.language_hint == "mr") else INDIAN_VOICES["hi"]
-        return INDIAN_VOICES["en"]
+            return INDIAN_MALE_VOICES["mr"] if (self.language_hint == "mr") else INDIAN_MALE_VOICES["hi"]
+        return INDIAN_MALE_VOICES["en"]
 
     async def _synthesize_edge_pcm(self, text: str, voice_name: str) -> tuple[np.ndarray, int]:
-        """Synthesize natural Indian neural speech via edge-tts and decode MP3 to float32 PCM in memory."""
         import av
         import edge_tts
 
-        communicate = edge_tts.Communicate(text, voice_name, rate="+4%")
+        communicate = edge_tts.Communicate(text, voice_name, rate="+0%", pitch="-2Hz")
         mp3_buf = io.BytesIO()
         async for chunk in communicate.stream():
             if self._barge_in_event.is_set():
@@ -122,8 +129,7 @@ class AivoVoice:
         chunks: list[np.ndarray] = []
         for frame in container.decode(audio=0):
             for resampled in resampler.resample(frame):
-                arr = resampled.to_ndarray().reshape(-1).astype("float32")
-                chunks.append(arr)
+                chunks.append(resampled.to_ndarray().reshape(-1).astype("float32"))
         container.close()
         pcm = np.concatenate(chunks) if chunks else np.zeros(0, dtype="float32")
         return pcm, 24000
@@ -133,7 +139,7 @@ class AivoVoice:
 
         if len(pcm) == 0:
             return
-        block = int(sample_rate * 0.04)  # 40ms frames for fast barge-in & smooth orb amplitude
+        block = int(sample_rate * 0.035)  # 35ms frames for snappy barge-in & 30Hz orb reactivity
         with sd.OutputStream(samplerate=sample_rate, channels=1, dtype="float32") as stream:
             for idx in range(0, len(pcm), block):
                 if self._barge_in_event.is_set():
@@ -172,7 +178,7 @@ class AivoVoice:
                 self._emit_state_threadsafe(
                     {"type": "audio_level", "mic_level": self.mic_level, "tts_level": self.tts_level, "speaking": True}
                 )
-                time.sleep(0.04)
+                time.sleep(0.035)
         finally:
             if voice is not None:
                 del voice
@@ -194,22 +200,25 @@ class AivoVoice:
                 continue
             self._barge_in_event.clear()
             self._last_spoken_text = text.strip()
-            voice_name = self._select_indian_voice(text, lang)
+            voice_name = self._select_indian_male_voice(text, lang)
             self._active_voice_name = voice_name
             self.speaking = True
-            self._emit_state_threadsafe({"type": "voice_state", "speaking": True, "tts_level": 0.5})
+            self._emit_state_threadsafe({"type": "voice_state", "speaking": True, "tts_level": 0.45})
+            t_start = time.perf_counter()
+            first_chunk_logged = False
             try:
-                pcm, sr = asyncio.run(self._synthesize_edge_pcm(text, voice_name))
-                if not self._barge_in_event.is_set() and len(pcm) > 0:
-                    self._play_pcm_with_barge_in(pcm, sr)
+                for sentence in _split_sentences(text):
+                    if self._barge_in_event.is_set():
+                        break
+                    pcm, sr = asyncio.run(self._synthesize_edge_pcm(sentence, voice_name))
+                    if not first_chunk_logged:
+                        self._last_tts_latency_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+                        first_chunk_logged = True
+                    if not self._barge_in_event.is_set() and len(pcm) > 0:
+                        self._play_pcm_with_barge_in(pcm, sr)
             except Exception as edge_exc:
-                logger.warning("edge-tts unavailable (%s); falling back to SAPI5", edge_exc)
-                self._active_voice_name = f"SAPI5 ({self.preferred_sapi_voice})"
-                try:
-                    self._speak_sapi5_blocking(text)
-                except Exception as sapi_exc:
-                    self._last_tts_error = str(sapi_exc)
-                    logger.error("SAPI5 fallback failed: %s", sapi_exc)
+                self._last_tts_error = f"Neural TTS error: {edge_exc}"
+                logger.error("Neural Indian TTS failed (robotic SAPI5 fallback removed): %s", edge_exc)
             finally:
                 self.speaking = False
                 self.tts_level = 0.0
@@ -217,7 +226,6 @@ class AivoVoice:
                 self._emit_state_threadsafe({"type": "voice_state", "speaking": False, "tts_level": 0.0})
 
     def speak(self, text: str, async_mode: bool = True, language: Optional[str] = None) -> None:
-        """Queue text for audible neural Indian TTS (with offline SAPI5 fallback)."""
         cleaned = text.strip()
         if not cleaned:
             return
@@ -227,29 +235,28 @@ class AivoVoice:
             self._tts_queue.put((cleaned, language or ""))
         else:
             self._barge_in_event.clear()
-            voice_name = self._select_indian_voice(cleaned, language)
+            voice_name = self._select_indian_male_voice(cleaned, language)
             self._active_voice_name = voice_name
             self.speaking = True
             try:
                 pcm, sr = asyncio.run(self._synthesize_edge_pcm(cleaned, voice_name))
                 self._play_pcm_with_barge_in(pcm, sr)
-            except Exception:
-                self._speak_sapi5_blocking(cleaned)
+            except Exception as exc:
+                self._last_tts_error = str(exc)
+                logger.error("Neural Indian TTS failed: %s", exc)
             finally:
                 self.speaking = False
                 self._last_spoken_end_ts = time.time()
 
     def test_speaker(self) -> dict[str, Any]:
-        """Play a gentle chime directly through sounddevice to verify speaker hardware."""
         try:
             import sounddevice as sd
 
             sr = 24000
-            t = np.linspace(0, 0.25, int(sr * 0.25), endpoint=False, dtype="float32")
-            tone1 = 0.15 * np.sin(2 * np.pi * 523.25 * t) * np.exp(-t * 6)
-            tone2 = 0.15 * np.sin(2 * np.pi * 659.25 * t) * np.exp(-t * 6)
-            chime = np.concatenate([tone1, tone2]).reshape(-1, 1)
-            sd.play(chime, samplerate=sr)
+            t = np.linspace(0, 0.22, int(sr * 0.22), endpoint=False, dtype="float32")
+            tone1 = 0.15 * np.sin(2 * np.pi * 440.0 * t) * np.exp(-t * 6)
+            tone2 = 0.15 * np.sin(2 * np.pi * 554.37 * t) * np.exp(-t * 6)
+            sd.play(np.concatenate([tone1, tone2]).reshape(-1, 1), samplerate=sr)
             sd.wait()
             out_dev = sd.query_devices(sd.default.device[1])["name"] if sd.default.device else "Default"
             return {"status": "ok", "output_device": out_dev}
@@ -257,14 +264,13 @@ class AivoVoice:
             return {"status": "error", "error": str(exc)}
 
     def test_voice(self) -> dict[str, Any]:
-        """Audibly speak the diagnostic phrase using the active Indian neural voice."""
         phrase = "Hello! I'm Aivo. How can I help you?"
         try:
             self.speak(phrase, async_mode=True, language="en")
             return {
                 "status": "ok",
                 "phrase": phrase,
-                "voice": self._active_voice_name,
+                "voice": self._select_indian_male_voice(phrase, "en"),
                 "error": self._last_tts_error,
             }
         except Exception as exc:
@@ -306,7 +312,6 @@ class AivoVoice:
             return {"status": "error", "error": str(exc), **info}
 
     def interrupt_speech(self) -> float:
-        """Immediately halt TTS playback (barge-in) and clear pending queue."""
         t0 = time.perf_counter()
         self._barge_in_event.set()
         while not self._tts_queue.empty():
@@ -432,15 +437,24 @@ class AivoVoice:
         self.listening = True
         self.muted = False
         self._reconnect_attempts = 0
+        if livekit_bridge.is_configured() and not livekit_bridge.connected:
+            await livekit_bridge.connect(on_event=self._on_state)
         self._listen_task = asyncio.create_task(self._mic_loop())
         self._emit_state_threadsafe({"type": "voice_state", "listening": True, "muted": False})
-        return {"status": "listening", "sample_rate": self.sample_rate, "devices": mic_info["input_devices"]}
+        return {
+            "status": "listening",
+            "sample_rate": self.sample_rate,
+            "devices": mic_info["input_devices"],
+            "livekit_connected": livekit_bridge.connected,
+        }
 
     async def stop_listening(self) -> dict[str, Any]:
         self.listening = False
         self.mic_level = 0.0
         if self._listen_task and not self._listen_task.done():
             self._listen_task.cancel()
+        if livekit_bridge.connected:
+            await livekit_bridge.disconnect()
         self._emit_state_threadsafe({"type": "voice_state", "listening": False, "mic_level": 0.0})
         return {"status": "stopped"}
 
@@ -448,7 +462,7 @@ class AivoVoice:
         import sounddevice as sd
 
         loop = asyncio.get_running_loop()
-        chunk_samples = int(self.sample_rate * 0.08)
+        chunk_samples = int(self.sample_rate * 0.08)  # 80ms
         speech_buffer: list[np.ndarray] = []
         silence_frames = 0
         in_speech = False
@@ -459,6 +473,12 @@ class AivoVoice:
         while self.listening:
             q: asyncio.Queue[np.ndarray] = asyncio.Queue(maxsize=120)
 
+            def _enqueue(arr: np.ndarray) -> None:
+                try:
+                    q.put_nowait(arr)
+                except asyncio.QueueFull:
+                    pass
+
             def audio_cb(indata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
                 if self.muted:
                     return
@@ -467,8 +487,8 @@ class AivoVoice:
                     self._ptt_frames.append(mono)
                     return
                 try:
-                    loop.call_soon_threadsafe(q.put_nowait, mono)
-                except asyncio.QueueFull:
+                    loop.call_soon_threadsafe(_enqueue, mono)
+                except RuntimeError:
                     pass
 
             try:
@@ -487,13 +507,16 @@ class AivoVoice:
                         except asyncio.TimeoutError:
                             continue
 
-                        if (time.time() - self._last_spoken_end_ts) < 0.55:
+                        if livekit_bridge.connected:
+                            await livekit_bridge.publish_pcm_int16(frame, self.sample_rate)
+
+                        if (time.time() - self._last_spoken_end_ts) < 0.50:
                             continue
 
                         rms = float(np.sqrt(np.mean(np.square(frame))))
                         self.mic_level = round(min(1.0, rms * 12.0), 3)
                         now = time.time()
-                        if (now - last_level_emit) > 0.08 and self._on_state:
+                        if (now - last_level_emit) > 0.06 and self._on_state:
                             last_level_emit = now
                             await self._on_state(
                                 {
@@ -520,12 +543,12 @@ class AivoVoice:
                             if in_speech:
                                 speech_buffer.append(frame)
                                 silence_frames += 1
-                                if silence_frames >= 8:
+                                if silence_frames >= 5:  # 400ms fast endpointing
                                     audio_data = np.concatenate(speech_buffer)
                                     speech_buffer.clear()
                                     in_speech = False
                                     silence_frames = 0
-                                    if len(audio_data) >= int(self.sample_rate * 0.4):
+                                    if len(audio_data) >= int(self.sample_rate * 0.35):
                                         text, lang = await loop.run_in_executor(None, self.transcribe_audio, audio_data)
                                         accepted, cleaned = self.should_accept_utterance(text)
                                         if accepted and cleaned and self._on_transcript:
@@ -557,7 +580,9 @@ class AivoVoice:
             "tts_level": self.tts_level,
             "whisper_loaded": self._whisper_model is not None,
             "gemini_live_available": bool(get_api_key("gemini")),
+            "livekit": livekit_bridge.get_status(),
             "last_barge_in_ms": self._last_barge_in_ms,
+            "last_tts_latency_ms": self._last_tts_latency_ms,
             "last_mic_error": self._last_mic_error,
             "last_tts_error": self._last_tts_error,
         }

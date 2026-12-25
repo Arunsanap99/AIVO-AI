@@ -36,6 +36,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [voiceTestMsg, setVoiceTestMsg] = useState<string>('')
   const [speakerTestMsg, setSpeakerTestMsg] = useState<string>('')
   const [micTestMsg, setMicTestMsg] = useState<string>('')
+  const [livekitMsg, setLivekitMsg] = useState<string>('')
   const [textCmd, setTextCmd] = useState('')
   const [textReply, setTextReply] = useState('')
   const [providerKey, setProviderKey] = useState('')
@@ -67,6 +68,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       data.status === 'ok'
         ? `Mic OK (RMS: ${data.rms}, Devices: ${(data.input_devices || []).length})`
         : `Error: ${data.error}`
+    )
+  }
+
+  const runTestLiveKit = async () => {
+    setLivekitMsg('Connecting to LiveKit...')
+    const res = await fetch(`${API_BASE}/api/voice/livekit/test`, { method: 'POST' })
+    const data = await res.json()
+    const cr = data.connect_result || {}
+    setLivekitMsg(
+      cr.status === 'connected'
+        ? `LiveKit OK (${cr.connect_latency_ms} ms, room: ${cr.room})`
+        : `Error: ${cr.error || 'Connection failed'}`
     )
   }
 
@@ -198,6 +211,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
                   {micTestMsg && <p className="text-[11px] text-zinc-400">{micTestMsg}</p>}
                 </div>
+              </div>
+
+              <div className="flex items-center justify-between p-4 rounded-xl bg-white/5 border border-white/10">
+                <div>
+                  <p className="text-xs font-medium">LiveKit Real-Time Audio Room</p>
+                  <p className="text-[11px] text-zinc-400">{livekitMsg || 'Verifies WebRTC room connection & audio track publishing'}</p>
+                </div>
+                <button
+                  onClick={runTestLiveKit}
+                  className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-medium cursor-pointer"
+                >
+                  Test LiveKit
+                </button>
               </div>
 
               <div className="flex items-center justify-between p-4 rounded-xl bg-white/5 border border-white/10">

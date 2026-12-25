@@ -6,8 +6,9 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from backend.config import settings
@@ -16,6 +17,7 @@ from backend.core.model_router.router import model_router
 from backend.database.db import db
 from backend.engines.aivo_operator.operator import aivo_operator
 from backend.engines.aivo_vision.vision import aivo_vision
+from backend.engines.aivo_voice.livekit_bridge import livekit_bridge
 from backend.engines.aivo_voice.voice import aivo_voice
 from backend.engines.browser.browser_engine import browser_engine
 from backend.engines.system_control import native as sys_native
@@ -41,10 +43,17 @@ app = FastAPI(title="AIVO AI Core API", version="0.2.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "tauri://localhost"],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    logging.getLogger("aivo.api").exception("Unhandled error on %s", request.url.path)
+    return JSONResponse(status_code=500, content={"detail": str(exc)})
 
 
 class TaskRequest(BaseModel):
@@ -294,6 +303,14 @@ async def voice_test_mic() -> dict[str, Any]:
 async def voice_set_language(lang: str) -> dict[str, Any]:
     aivo_voice.language_hint = None if lang == "auto" else lang
     return {"language_hint": aivo_voice.language_hint or "auto"}
+
+
+@app.post("/api/voice/livekit/test")
+async def voice_test_livekit() -> dict[str, Any]:
+    conn = await livekit_bridge.connect(on_event=aivo_core.emit)
+    status = livekit_bridge.get_status()
+    await livekit_bridge.disconnect()
+    return {"connect_result": conn, "status": status}
 
 
 @app.websocket("/ws/events")

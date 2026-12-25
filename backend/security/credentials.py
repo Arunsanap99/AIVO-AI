@@ -12,11 +12,21 @@ from keyring.errors import KeyringError
 logger = logging.getLogger("aivo.security.credentials")
 
 SERVICE_NAME = "AIVO-AI"
-SUPPORTED_PROVIDERS = ("gemini", "groq", "openrouter")
+SUPPORTED_PROVIDERS = (
+    "gemini",
+    "groq",
+    "openrouter",
+    "livekit_url",
+    "livekit_api_key",
+    "livekit_api_secret",
+)
 
 
 def _env_var_name(provider: str) -> str:
-    return f"{provider.upper()}_API_KEY"
+    p = provider.upper()
+    if p.startswith("LIVEKIT_"):
+        return p
+    return f"{p}_API_KEY"
 
 
 def store_api_key(provider: str, api_key: str) -> bool:

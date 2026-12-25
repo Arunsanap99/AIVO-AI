@@ -72,8 +72,13 @@ class Database:
 
     async def connect(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = await aiosqlite.connect(str(self.db_path))
+        self.conn = await aiosqlite.connect(str(self.db_path), timeout=15.0)
         self.conn.row_factory = aiosqlite.Row
+        await self.conn.execute("PRAGMA busy_timeout=5000;")
+        try:
+            await self.conn.execute("PRAGMA journal_mode=WAL;")
+        except Exception:
+            pass
         await self.conn.executescript(SCHEMA_SQL)
         # Recover any orphaned tasks left non-terminal from a previous process crash/restart
         await self.conn.execute(
