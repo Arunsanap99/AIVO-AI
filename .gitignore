@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Environment & Secrets
+.env
+.env.local
+*.key
+*.pem
+
+# Databases & Logs
+*.db
+*.sqlite
+*.sqlite3
+logs/
+*.log
+
+# Models & Caches (large binaries)
+models/*
+!models/.gitkeep
+.cache/
+
+# Node / Frontend / Tauri
+node_modules/
+apps/desktop/dist/
+apps/desktop/src-tauri/target/
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store

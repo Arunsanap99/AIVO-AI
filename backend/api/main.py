@@ -1,0 +1,130 @@
+"""FastAPI Gateway & Local WebSocket IPC Server for AIVO AI."""
+
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+from backend.config import settings
+from backend.core.aivo_core.orchestrator import aivo_core
+from backend.core.model_router.router import model_router
+from backend.database.db import db
+from backend.engines.system_control import native as sys_native
+from backend.security.credentials import delete_api_key, get_configured_providers, store_api_key
+
+logging.basicConfig(level=getattr(logging, settings.aivo_log_level.upper(), logging.INFO))
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    await db.connect()
+    yield
+    await db.close()
+
+
+app = FastAPI(title="AIVO AI Core API", version="0.1.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "tauri://localhost"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class TaskRequest(BaseModel):
+    instruction: str
+    mode: str = "autonomous"
+    priority: int = 5
+
+
+class ProviderKeyRequest(BaseModel):
+    provider: str
+    api_key: str
+
+
+@app.get("/health")
+async def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "service": "AIVO AI",
+        "tagline": "Think. Speak. Done.",
+        "active_window": sys_native.get_active_window_title(),
+    }
+
+
+@app.get("/api/system/metrics")
+async def system_metrics() -> dict[str, Any]:
+    return sys_native.get_system_metrics()
+
+
+@app.get("/api/providers")
+async def list_providers() -> dict[str, Any]:
+    return {
+        "providers": await model_router.get_status_snapshot(),
+        "configured": get_configured_providers(),
+    }
+
+
+@app.post("/api/providers/key")
+async def save_provider_key(req: ProviderKeyRequest) -> dict[str, Any]:
+    try:
+        ok = store_api_key(req.provider, req.api_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not ok:
+        raise HTTPException(status_code=500, detail="Failed to store API key in Windows Credential Manager")
+    model_router.refresh_configuration()
+    return {"status": "saved", "provider": req.provider}
+
+
+@app.delete("/api/providers/key/{provider}")
+async def remove_provider_key(provider: str) -> dict[str, Any]:
+    delete_api_key(provider)
+    model_router.refresh_configuration()
+    return {"status": "deleted", "provider": provider}
+
+
+@app.get("/api/tasks")
+async def list_tasks() -> list[dict[str, Any]]:
+    return await db.fetch_all("SELECT * FROM tasks ORDER BY created_at DESC LIMIT 50")
+
+
+@app.post("/api/tasks")
+async def create_task(req: TaskRequest) -> dict[str, Any]:
+    if not req.instruction.strip():
+        raise HTTPException(status_code=400, detail="Instruction cannot be empty")
+    return await aivo_core.submit_task(req.instruction, mode=req.mode, priority=req.priority)
+
+
+@app.post("/api/tasks/{task_id}/cancel")
+async def cancel_task(task_id: str) -> dict[str, Any]:
+    await aivo_core.cancel_task(task_id)
+    return {"status": "cancelled", "task_id": task_id}
+
+
+@app.post("/api/emergency-stop")
+async def emergency_stop() -> dict[str, Any]:
+    cancelled = await aivo_core.emergency_stop()
+    return {"status": "stopped", "cancelled_tasks": cancelled}
+
+
+@app.websocket("/ws/events")
+async def websocket_events(websocket: WebSocket) -> None:
+    await websocket.accept()
+
+    async def forward(event: dict[str, Any]) -> None:
+        await websocket.send_json(event)
+
+    aivo_core.subscribe(forward)
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        aivo_core.unsubscribe(forward)
