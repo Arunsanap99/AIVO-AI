@@ -1,4 +1,4 @@
-"""Aivo Voice: Continuous Microphone Listening, Echo Guard, Wake Word, Push-to-Talk, VAD, Barge-in, and STT/TTS."""
+"""Aivo Voice: Reliable SAPI5 TTS Queue, Hallucination-Filtered Whisper STT, Echo Guard, and Real-Time Amplitude."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import difflib
 import logging
 import os
+import queue
 import re
 import threading
 import time
@@ -22,10 +23,24 @@ MODELS_DIR = BASE_DIR / "models" / "whisper"
 os.environ.setdefault("HF_HOME", str(BASE_DIR / ".cache" / "huggingface"))
 
 TranscriptCallback = Callable[[str, str], Awaitable[None]]  # (text, detected_language)
+StateCallback = Callable[[dict[str, Any]], Awaitable[None]]
+
+_HALLUCINATION_PHRASES = {
+    "thank you",
+    "thank you.",
+    "thanks for watching",
+    "thanks for watching.",
+    "bye",
+    "bye.",
+    "you",
+    "...",
+    "subtitles by",
+    "amara.org",
+}
 
 
 class AivoVoice:
-    """Real-time, non-blocking voice pipeline with echo guard, barge-in, wake word, and push-to-talk."""
+    """Real-time, non-blocking voice pipeline with dedicated COM STA TTS worker and STT filtering."""
 
     def __init__(self) -> None:
         self.listening: bool = False
@@ -37,17 +52,150 @@ class AivoVoice:
         self.sample_rate: int = 16000
         self.language_hint: Optional[str] = None  # None = auto (EN/HI/Hinglish/MR)
         self.preferred_voice_name: str = "Zira"
+        self.mic_level: float = 0.0
+        self.tts_level: float = 0.0
+
         self._whisper_model: Any = None
         self._listen_task: Optional[asyncio.Task[Any]] = None
         self._on_transcript: Optional[TranscriptCallback] = None
+        self._on_state: Optional[StateCallback] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+        self._tts_queue: queue.Queue[Optional[str]] = queue.Queue()
+        self._tts_thread: Optional[threading.Thread] = None
         self._barge_in_event = threading.Event()
         self._last_barge_in_ms: float = 0.0
+        self._last_tts_error: Optional[str] = None
+        self._active_voice_name: str = ""
+
         self._last_spoken_text: str = ""
         self._last_spoken_end_ts: float = 0.0
         self._last_interaction_ts: float = 0.0
+        self._last_transcript: str = ""
+        self._last_transcript_ts: float = 0.0
         self._ptt_frames: list[np.ndarray] = []
         self._reconnect_attempts: int = 0
         self._last_mic_error: Optional[str] = None
+
+    def set_state_callback(self, cb: Optional[StateCallback], loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
+        self._on_state = cb
+        if loop is not None:
+            self._loop = loop
+
+    def _emit_state_threadsafe(self, payload: dict[str, Any]) -> None:
+        if self._on_state and self._loop and not self._loop.is_closed():
+            asyncio.run_coroutine_threadsafe(self._on_state(payload), self._loop)
+
+    def _ensure_tts_worker(self) -> None:
+        if self._tts_thread is not None and self._tts_thread.is_alive():
+            return
+        self._tts_thread = threading.Thread(target=self._tts_worker_loop, daemon=True, name="aivo-tts-worker")
+        self._tts_thread.start()
+
+    def _tts_worker_loop(self) -> None:
+        import pythoncom
+        import win32com.client
+
+        pythoncom.CoInitialize()
+        voice = None
+        try:
+            voice = win32com.client.Dispatch("SAPI.SpVoice")
+            for v in voice.GetVoices():
+                desc = v.GetDescription()
+                if self.preferred_voice_name.lower() in desc.lower():
+                    voice.Voice = v
+                    self._active_voice_name = desc
+                    break
+            if not self._active_voice_name:
+                self._active_voice_name = voice.Voice.GetDescription()
+            voice.Rate = 1
+            voice.Volume = 100
+
+            while True:
+                text = self._tts_queue.get()
+                if text is None:
+                    break
+                if not text.strip():
+                    continue
+                self._barge_in_event.clear()
+                self._last_spoken_text = text.strip()
+                self.speaking = True
+                self._emit_state_threadsafe({"type": "voice_state", "speaking": True, "tts_level": 0.6})
+                try:
+                    voice.Speak(text, 1)  # SVSFlagsAsync = 1
+                    phase = 0.0
+                    while voice.Status.RunningState == 2:
+                        if self._barge_in_event.is_set():
+                            voice.Speak("", 2)  # SVSFPurgeBeforeSpeak = 2
+                            break
+                        phase += 0.35
+                        self.tts_level = round(0.45 + 0.35 * abs(float(np.sin(phase))), 3)
+                        self._emit_state_threadsafe({"type": "audio_level", "mic_level": self.mic_level, "tts_level": self.tts_level, "speaking": True})
+                        time.sleep(0.05)
+                except Exception as exc:
+                    self._last_tts_error = str(exc)
+                    logger.error("SAPI5 TTS playback error: %s", exc)
+                finally:
+                    self.speaking = False
+                    self.tts_level = 0.0
+                    self._last_spoken_end_ts = time.time()
+                    self._emit_state_threadsafe({"type": "voice_state", "speaking": False, "tts_level": 0.0})
+        except Exception as exc:
+            self._last_tts_error = str(exc)
+            logger.error("TTS worker initialization failed: %s", exc)
+        finally:
+            if voice is not None:
+                del voice
+            pythoncom.CoUninitialize()
+
+    def speak(self, text: str, async_mode: bool = True) -> None:
+        """Queue text for audible SAPI5 playback."""
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        self._last_tts_error = None
+        if async_mode:
+            self._ensure_tts_worker()
+            self._tts_queue.put(cleaned)
+        else:
+            import pythoncom
+            import win32com.client
+
+            pythoncom.CoInitialize()
+            voice = None
+            try:
+                voice = win32com.client.Dispatch("SAPI.SpVoice")
+                for v in voice.GetVoices():
+                    if self.preferred_voice_name.lower() in v.GetDescription().lower():
+                        voice.Voice = v
+                        break
+                voice.Rate = 1
+                voice.Volume = 100
+                self.speaking = True
+                voice.Speak(cleaned, 0)
+            except Exception as exc:
+                self._last_tts_error = str(exc)
+                raise
+            finally:
+                self.speaking = False
+                self._last_spoken_end_ts = time.time()
+                if voice is not None:
+                    del voice
+                pythoncom.CoUninitialize()
+
+    def test_voice(self) -> dict[str, Any]:
+        """Audibly speak the diagnostic phrase and report real SAPI5 status/errors."""
+        phrase = "Hello! I'm Aivo. How can I help you?"
+        try:
+            self.speak(phrase, async_mode=True)
+            return {
+                "status": "ok",
+                "phrase": phrase,
+                "voice": self._active_voice_name or self.preferred_voice_name,
+                "error": self._last_tts_error,
+            }
+        except Exception as exc:
+            return {"status": "error", "error": str(exc)}
 
     def check_microphone_available(self) -> dict[str, Any]:
         """Check available Windows audio input devices."""
@@ -65,59 +213,45 @@ class AivoVoice:
         except Exception as exc:
             return {"available": False, "error": str(exc), "input_devices": []}
 
-    def speak(self, text: str, async_mode: bool = True) -> None:
-        """Speak text via a consistent Windows SAPI5 voice with instant barge-in purge."""
-        if not text.strip():
-            return
-        self._barge_in_event.clear()
-        self._last_spoken_text = text.strip()
+    def test_microphone(self, duration_s: float = 0.4) -> dict[str, Any]:
+        """Open the default microphone briefly and measure real input RMS."""
+        info = self.check_microphone_available()
+        if not info.get("available"):
+            return {"status": "error", "error": info.get("error") or "No microphone found", **info}
+        try:
+            import sounddevice as sd
 
-        def _do_speak() -> None:
-            import pythoncom
-
-            pythoncom.CoInitialize()
-            try:
-                import win32com.client
-
-                voice = win32com.client.Dispatch("SAPI.SpVoice")
-                # Select consistent voice if available
-                try:
-                    for v in voice.GetVoices():
-                        if self.preferred_voice_name.lower() in v.GetDescription().lower():
-                            voice.Voice = v
-                            break
-                except Exception:
-                    pass
-                voice.Rate = 1
-                self.speaking = True
-                voice.Speak(text, 1)  # SVSFlagsAsync = 1
-                while voice.Status.RunningState == 2:
-                    if self._barge_in_event.is_set():
-                        voice.Speak("", 2)  # SVSFPurgeBeforeSpeak = 2
-                        break
-                    time.sleep(0.025)
-            finally:
-                self.speaking = False
-                self._last_spoken_end_ts = time.time()
-                pythoncom.CoUninitialize()
-
-        if async_mode:
-            threading.Thread(target=_do_speak, daemon=True, name="aivo-tts").start()
-        else:
-            _do_speak()
+            samples = int(self.sample_rate * duration_s)
+            rec = sd.rec(samples, samplerate=self.sample_rate, channels=1, dtype="float32")
+            sd.wait()
+            rms = float(np.sqrt(np.mean(np.square(rec))))
+            return {
+                "status": "ok",
+                "rms": round(rms, 5),
+                "default_input_index": info.get("default_input_index"),
+                "input_devices": info.get("input_devices", []),
+            }
+        except Exception as exc:
+            return {"status": "error", "error": str(exc), **info}
 
     def interrupt_speech(self) -> float:
-        """Immediately halt TTS playback (barge-in) and return interruption latency in ms."""
+        """Immediately halt TTS playback (barge-in) and clear pending queue."""
         t0 = time.perf_counter()
         self._barge_in_event.set()
+        while not self._tts_queue.empty():
+            try:
+                self._tts_queue.get_nowait()
+            except queue.Empty:
+                break
         self.speaking = False
+        self.tts_level = 0.0
         self._last_spoken_end_ts = time.time()
         latency = round((time.perf_counter() - t0) * 1000.0, 2)
         self._last_barge_in_ms = latency
+        self._emit_state_threadsafe({"type": "voice_state", "speaking": False, "tts_level": 0.0})
         return latency
 
     def is_self_echo(self, transcript: str) -> bool:
-        """Reject transcripts that echo AIVO's own recent TTS output."""
         if not self._last_spoken_text or (time.time() - self._last_spoken_end_ts) > 3.5:
             return False
         t_norm = re.sub(r"\W+", " ", transcript.lower()).strip()
@@ -126,31 +260,40 @@ class AivoVoice:
             return False
         if t_norm in s_norm and len(t_norm) > 8:
             return True
-        ratio = difflib.SequenceMatcher(None, t_norm, s_norm[: len(t_norm) + 20]).ratio()
-        return ratio >= 0.75
+        return difflib.SequenceMatcher(None, t_norm, s_norm[: len(t_norm) + 20]).ratio() >= 0.72
 
     def should_accept_utterance(self, transcript: str) -> tuple[bool, str]:
-        """Apply echo guard and optional wake-word + conversational follow-up window."""
-        if self.is_self_echo(transcript):
-            return False, ""
-        now = time.time()
+        """Filter hallucinations, self-echo, duplicates, and apply optional wake-word window."""
         cleaned = transcript.strip()
+        stripped_punct = cleaned.lower().strip(" .!?,")
+        if not stripped_punct or len(stripped_punct) < 2:
+            return False, ""
+        if stripped_punct in _HALLUCINATION_PHRASES:
+            return False, ""
+        if self.is_self_echo(cleaned):
+            return False, ""
+
+        now = time.time()
+        # Deduplicate identical transcript within 3s
+        if cleaned.lower() == self._last_transcript.lower() and (now - self._last_transcript_ts) < 3.0:
+            return False, ""
+        self._last_transcript = cleaned
+        self._last_transcript_ts = now
+
         has_wake = bool(re.match(r"^(hey|hi|ok)\s+aivo[,!\s]*", cleaned, flags=re.IGNORECASE))
         if has_wake:
-            cleaned = re.sub(r"^(hey|hi|ok)\s+aivo[,!\s]*", "", cleaned, flags=re.IGNORECASE).strip()
+            stripped = re.sub(r"^(hey|hi|ok)\s+aivo[,!\s]*", "", cleaned, flags=re.IGNORECASE).strip()
             self._last_interaction_ts = now
-            return True, cleaned
+            return True, stripped or "hey aivo"
         if not self.wake_word_enabled:
             self._last_interaction_ts = now
             return True, cleaned
-        # Inside active conversational follow-up window -> no wake word needed
         if (now - self._last_interaction_ts) <= self.conversation_window_seconds:
             self._last_interaction_ts = now
             return True, cleaned
         return False, ""
 
     def load_whisper(self, model_size: str = "base") -> Any:
-        """Lazy-load faster-whisper into D:\\AVIO AI\\models\\whisper (int8 CPU)."""
         if self._whisper_model is not None:
             return self._whisper_model
         from faster_whisper import WhisperModel
@@ -168,16 +311,26 @@ class AivoVoice:
         self._whisper_model = None
 
     def transcribe_audio(self, audio_f32: np.ndarray) -> tuple[str, str]:
-        """Transcribe 16 kHz mono float32 audio via faster-whisper."""
+        """Transcribe audio with strict no_speech_prob and avg_logprob filtering."""
         model = self.load_whisper("base")
         segments, info = model.transcribe(
             audio_f32,
             language=self.language_hint,
             vad_filter=True,
             beam_size=1,
+            no_speech_threshold=0.6,
+            log_prob_threshold=-1.0,
         )
-        text = " ".join(seg.text.strip() for seg in segments).strip()
-        return text, getattr(info, "language", "unknown")
+        valid_parts: list[str] = []
+        for seg in segments:
+            if getattr(seg, "no_speech_prob", 0.0) > 0.6:
+                continue
+            if getattr(seg, "avg_logprob", 0.0) < -1.0:
+                continue
+            txt = seg.text.strip()
+            if txt and txt.lower().strip(" .!?") not in _HALLUCINATION_PHRASES:
+                valid_parts.append(txt)
+        return " ".join(valid_parts).strip(), getattr(info, "language", "unknown")
 
     def start_push_to_talk(self) -> dict[str, Any]:
         self._ptt_frames.clear()
@@ -194,40 +347,46 @@ class AivoVoice:
         self._ptt_frames.clear()
         loop = asyncio.get_running_loop()
         text, lang = await loop.run_in_executor(None, self.transcribe_audio, audio_data)
-        if text and self._on_transcript:
-            await self._on_transcript(text, lang)
-        return {"status": "transcribed", "transcript": text, "language": lang}
+        accepted, cleaned = self.should_accept_utterance(text)
+        if accepted and cleaned and self._on_transcript:
+            await self._on_transcript(cleaned, lang)
+        return {"status": "transcribed", "transcript": cleaned if accepted else "", "language": lang}
 
     async def start_listening(self, on_transcript: TranscriptCallback) -> dict[str, Any]:
-        """Start continuous background microphone listening with VAD, echo guard, and auto-recovery."""
         mic_info = self.check_microphone_available()
         if not mic_info.get("available"):
             self._last_mic_error = mic_info.get("error") or "No microphone input device found"
             return {"status": "error", "error": self._last_mic_error}
         if self.listening:
             return {"status": "already_listening"}
+        self._loop = asyncio.get_running_loop()
         self._on_transcript = on_transcript
         self.listening = True
+        self.muted = False
         self._reconnect_attempts = 0
         self._listen_task = asyncio.create_task(self._mic_loop())
+        self._emit_state_threadsafe({"type": "voice_state", "listening": True, "muted": False})
         return {"status": "listening", "sample_rate": self.sample_rate, "devices": mic_info["input_devices"]}
 
     async def stop_listening(self) -> dict[str, Any]:
         self.listening = False
+        self.mic_level = 0.0
         if self._listen_task and not self._listen_task.done():
             self._listen_task.cancel()
+        self._emit_state_threadsafe({"type": "voice_state", "listening": False, "mic_level": 0.0})
         return {"status": "stopped"}
 
     async def _mic_loop(self) -> None:
         import sounddevice as sd
 
         loop = asyncio.get_running_loop()
-        chunk_samples = int(self.sample_rate * 0.08)  # 80 ms frames
+        chunk_samples = int(self.sample_rate * 0.08)  # 80 ms
         speech_buffer: list[np.ndarray] = []
         silence_frames = 0
         in_speech = False
-        noise_floor = 0.008
+        noise_floor = 0.010
         consecutive_loud = 0
+        last_level_emit = 0.0
 
         while self.listening:
             q: asyncio.Queue[np.ndarray] = asyncio.Queue(maxsize=120)
@@ -260,13 +419,24 @@ class AivoVoice:
                         except asyncio.TimeoutError:
                             continue
 
-                        # Cooldown right after TTS stops to avoid tail echo
-                        if (time.time() - self._last_spoken_end_ts) < 0.45:
+                        if (time.time() - self._last_spoken_end_ts) < 0.55:
                             continue
 
                         rms = float(np.sqrt(np.mean(np.square(frame))))
-                        # Higher barge-in threshold while speaking to reject speaker echo
-                        threshold = max(0.035, noise_floor * 3.0) if self.speaking else max(0.014, noise_floor * 2.2)
+                        self.mic_level = round(min(1.0, rms * 12.0), 3)
+                        now = time.time()
+                        if (now - last_level_emit) > 0.08 and self._on_state:
+                            last_level_emit = now
+                            await self._on_state(
+                                {
+                                    "type": "audio_level",
+                                    "mic_level": self.mic_level,
+                                    "tts_level": self.tts_level,
+                                    "speaking": self.speaking,
+                                }
+                            )
+
+                        threshold = max(0.040, noise_floor * 3.2) if self.speaking else max(0.018, noise_floor * 2.4)
 
                         if rms > threshold:
                             consecutive_loud += 1
@@ -282,19 +452,18 @@ class AivoVoice:
                             if in_speech:
                                 speech_buffer.append(frame)
                                 silence_frames += 1
-                                if silence_frames >= 8:  # ~640ms silence
+                                if silence_frames >= 8:
                                     audio_data = np.concatenate(speech_buffer)
                                     speech_buffer.clear()
                                     in_speech = False
                                     silence_frames = 0
-                                    if len(audio_data) >= int(self.sample_rate * 0.35):
+                                    if len(audio_data) >= int(self.sample_rate * 0.4):
                                         text, lang = await loop.run_in_executor(None, self.transcribe_audio, audio_data)
                                         accepted, cleaned = self.should_accept_utterance(text)
                                         if accepted and cleaned and self._on_transcript:
                                             await self._on_transcript(cleaned, lang)
                             else:
-                                # Adaptive noise floor tracking during silence
-                                noise_floor = 0.95 * noise_floor + 0.05 * min(rms, 0.02)
+                                noise_floor = 0.95 * noise_floor + 0.05 * min(rms, 0.025)
             except asyncio.CancelledError:
                 return
             except Exception as exc:
@@ -303,6 +472,7 @@ class AivoVoice:
                 logger.warning("Microphone disconnected/error (attempt %d): %s", self._reconnect_attempts, exc)
                 if self._reconnect_attempts >= 5:
                     self.listening = False
+                    self._emit_state_threadsafe({"type": "voice_state", "listening": False, "error": self._last_mic_error})
                     return
                 await asyncio.sleep(min(2.0 * self._reconnect_attempts, 8.0))
 
@@ -313,10 +483,15 @@ class AivoVoice:
             "muted": self.muted,
             "wake_word_enabled": self.wake_word_enabled,
             "push_to_talk_active": self.push_to_talk_active,
+            "language_hint": self.language_hint or "auto",
+            "voice_name": self._active_voice_name or self.preferred_voice_name,
+            "mic_level": self.mic_level,
+            "tts_level": self.tts_level,
             "whisper_loaded": self._whisper_model is not None,
             "gemini_live_available": bool(get_api_key("gemini")),
             "last_barge_in_ms": self._last_barge_in_ms,
             "last_mic_error": self._last_mic_error,
+            "last_tts_error": self._last_tts_error,
         }
 
 

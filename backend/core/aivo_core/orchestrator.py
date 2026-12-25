@@ -1,4 +1,4 @@
-"""Aivo Core Autonomous & Guided Orchestrator (Phases 2-7)."""
+"""Aivo Core Autonomous, Guided & Conversational Orchestrator."""
 
 from __future__ import annotations
 
@@ -22,13 +22,50 @@ EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 FAST_APPS = {"chrome", "google chrome", "edge", "notepad", "calc", "calculator", "vs code", "vscode", "explorer", "terminal"}
 
+_ACTION_VERBS = (
+    "open ",
+    "close ",
+    "launch ",
+    "start ",
+    "search ",
+    "find ",
+    "write ",
+    "type ",
+    "click ",
+    "press ",
+    "go to ",
+    "navigate ",
+    "download ",
+    "create ",
+    "make ",
+    "move ",
+    "delete ",
+    "remove ",
+    "run ",
+    "check system",
+    "system status",
+    "system metrics",
+)
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def is_actionable_command(text: str) -> bool:
+    """Distinguish computer automation requests from conversational messages/questions."""
+    lower = text.lower().strip()
+    if not lower:
+        return False
+    if lower in ("hey aivo", "hi aivo", "hello aivo", "hi", "hello", "hey"):
+        return False
+    if any(lower.startswith(v) or f" {v}" in lower for v in _ACTION_VERBS):
+        return True
+    return False
+
+
 class AivoCore:
-    """Unified AI orchestrator: PLAN -> EXECUTE -> OBSERVE -> VERIFY -> RECOVER."""
+    """Unified AI orchestrator with separate Conversation and Computer Task lifecycles."""
 
     def __init__(self) -> None:
         self._active_tasks: dict[str, asyncio.Task[Any]] = {}
@@ -39,7 +76,7 @@ class AivoCore:
         self._foreground_lock = asyncio.Lock()
         self._emergency_stopped = False
         self.manual_override = False
-        self.voice_feedback_enabled = False
+        self.voice_feedback_enabled = True
 
     def subscribe(self, callback: EventCallback) -> None:
         self._event_listeners.append(callback)
@@ -55,6 +92,9 @@ class AivoCore:
             except Exception:
                 continue
 
+    async def _emit_orb_state(self, state: str, status_text: str = "") -> None:
+        await self.emit({"type": "orb_state", "state": state, "status_text": status_text})
+
     def set_manual_override(self, enabled: bool) -> dict[str, Any]:
         self.manual_override = enabled
         if enabled:
@@ -66,25 +106,85 @@ class AivoCore:
                 evt.set()
         return {"manual_override": self.manual_override}
 
-    async def handle_voice_transcript(self, text: str, language: str = "en") -> Optional[dict[str, Any]]:
-        """Process a live voice transcript: handle interruptions, cancellations, or new tasks."""
-        cleaned = re.sub(r"^(hey|hi|ok)\s+aivo[,!\s]*", "", text.strip(), flags=re.IGNORECASE).strip()
-        if not cleaned:
-            return None
-        lower = cleaned.lower()
+    async def _save_conversation(self, role: str, content: str, language: str = "en") -> None:
+        await db.execute(
+            "INSERT INTO conversations (role, content, language, created_at) VALUES (?, ?, ?, ?)",
+            (role, content, language, _utc_now()),
+        )
+        await self.emit({"type": "conversation", "role": role, "content": content, "language": language})
 
+    async def handle_user_input(
+        self,
+        text: str,
+        mode: str = "autonomous",
+        language: str = "en",
+        speak_reply: bool = True,
+    ) -> dict[str, Any]:
+        """Route user input cleanly to either conversational reply or computer task execution."""
+        cleaned = re.sub(r"^(hey|hi|ok)\s+aivo[,!\s]*", "", text.strip(), flags=re.IGNORECASE).strip()
+        if not cleaned or cleaned.lower() in ("hey aivo", "hi aivo", "hello aivo", "hi", "hello", "hey"):
+            await self._save_conversation("user", text.strip(), language)
+            reply = "Hey! What can I help you with?"
+            await self._save_conversation("assistant", reply, language)
+            if speak_reply and self.voice_feedback_enabled:
+                aivo_voice.speak(reply)
+            await self._emit_orb_state("idle", "Ready to help")
+            return {"kind": "conversation", "reply": reply}
+
+        lower = cleaned.lower().rstrip(".!")
         if lower in ("stop", "stop speaking", "be quiet", "shut up", "ruko"):
             aivo_voice.interrupt_speech()
-            return {"action": "speech_interrupted"}
+            await self._emit_orb_state("idle", "Ready to help")
+            return {"kind": "control", "action": "speech_interrupted"}
 
-        if lower in ("cancel", "cancel task", "abort", "stop task"):
+        if lower in ("wait, don't do that", "wait don't do that", "cancel", "cancel task", "abort", "stop task"):
             for tid in list(self._active_tasks.keys()):
                 await self.cancel_task(tid)
-            if self.voice_feedback_enabled:
-                aivo_voice.speak("Task cancelled.")
-            return {"action": "tasks_cancelled"}
+            reply = "Okay, cancelled."
+            await self._save_conversation("assistant", reply, language)
+            if speak_reply and self.voice_feedback_enabled:
+                aivo_voice.speak(reply)
+            await self._emit_orb_state("idle", "Ready to help")
+            return {"kind": "control", "action": "tasks_cancelled", "reply": reply}
 
-        return await self.submit_task(cleaned, mode="voice")
+        if lower in ("okay, continue", "okay continue", "continue", "resume"):
+            resumed = 0
+            for tid in list(self._pause_events.keys()):
+                if await self.resume_task(tid):
+                    resumed += 1
+            reply = "Resuming now." if resumed else "Nothing is paused right now."
+            await self._save_conversation("assistant", reply, language)
+            if speak_reply and self.voice_feedback_enabled:
+                aivo_voice.speak(reply)
+            return {"kind": "control", "action": "resumed", "reply": reply}
+
+        await self._save_conversation("user", cleaned, language)
+
+        if not is_actionable_command(cleaned):
+            await self._emit_orb_state("thinking", "Thinking...")
+            try:
+                sys_prompt = (
+                    "You are Aivo, a friendly, concise Windows voice assistant. "
+                    "Answer conversationally in 1-3 clear sentences in the user's language."
+                )
+                resp = await model_router.generate(cleaned, system_instruction=sys_prompt)
+                reply = resp.text.strip()
+                await self._save_conversation("assistant", reply, language)
+                if speak_reply and self.voice_feedback_enabled:
+                    aivo_voice.speak(reply[:280])
+                await self._emit_orb_state("idle", "Ready to help")
+                return {"kind": "conversation", "reply": reply, "provider": resp.provider}
+            except Exception as exc:
+                err_reply = f"I couldn't reach an AI provider right now: {exc}"
+                await self._save_conversation("assistant", err_reply, language)
+                await self._emit_orb_state("error", "Provider unavailable")
+                return {"kind": "conversation", "reply": err_reply, "error": str(exc)}
+
+        task = await self.submit_task(cleaned, mode=mode)
+        return {"kind": "task", "task": task, "reply": f"Working on: {task['title']}"}
+
+    async def handle_voice_transcript(self, text: str, language: str = "en") -> Optional[dict[str, Any]]:
+        return await self.handle_user_input(text, mode="voice", language=language, speak_reply=True)
 
     async def submit_task(
         self,
@@ -105,7 +205,7 @@ class AivoCore:
         self._pause_events[task_id] = pause_evt
         self._pending_modifications[task_id] = []
 
-        initial_status = "pending" if depends_on else "running"
+        initial_status = "queued" if depends_on else "planning"
         await db.execute(
             """
             INSERT INTO tasks (id, title, instruction, status, priority, mode, created_at, updated_at)
@@ -113,7 +213,8 @@ class AivoCore:
             """,
             (task_id, title, instruction, initial_status, priority, mode, now, now),
         )
-        await self._record_event(task_id, "UNDERSTAND", f"Received instruction ({mode}): {instruction}")
+        await self._record_event(task_id, "QUEUED", f"Queued ({mode}): {instruction}")
+        await self._emit_orb_state("thinking", "Understanding...")
 
         runner = asyncio.create_task(
             self._execute_task(task_id, instruction, mode, auto_approve_confirm, depends_on)
@@ -185,6 +286,7 @@ class AivoCore:
             )
             await self._record_event(tid, "EMERGENCY_STOP", "Stopped via emergency kill switch.")
         await self.emit({"type": "emergency_stop", "cancelled_count": count})
+        await self._emit_orb_state("idle", "Stopped")
         return count
 
     async def _record_event(
@@ -253,7 +355,6 @@ class AivoCore:
             await asyncio.sleep(0.25)
 
     async def _execute_tool_with_recovery(self, task_id: str, name: str, args: dict[str, Any]) -> Any:
-        """Execute a tool with bounded retry & window-cache invalidation on transient errors."""
         last_result: Any = None
         for attempt in range(1, 3):
             if name in FOREGROUND_TOOLS:
@@ -283,140 +384,17 @@ class AivoCore:
         depends_on: Optional[str],
     ) -> None:
         try:
-            if depends_on:
-                ok = await self._wait_for_dependency(task_id, depends_on)
-                if not ok:
-                    await db.execute(
-                        "UPDATE tasks SET status = ?, error = ?, updated_at = ? WHERE id = ?",
-                        ("cancelled", f"Dependency '{depends_on}' did not complete", _utc_now(), task_id),
-                    )
-                    return
-
-            cleaned = re.sub(r"^(hey|hi|ok)\s+aivo[,!\s]*", "", instruction.strip(), flags=re.IGNORECASE).strip()
-            lower = cleaned.lower().rstrip(".!")
-
-            # Fast Level 1 local routing (zero LLM tokens for simple deterministic commands)
-            if lower in ("system status", "check system", "system metrics"):
-                await self._record_event(task_id, "PLAN", "Fast native telemetry check")
-                metrics = sys_native.get_system_metrics()
-                summary = (
-                    f"CPU {metrics['cpu_percent']}% | RAM {metrics['ram_used_gb']}/{metrics['ram_total_gb']} GB "
-                    f"({metrics['ram_percent']}%)"
-                )
-                await self._complete_task(task_id, summary, metrics, mode)
-                return
-
-            if lower.startswith("open ") and " and " not in lower and " then " not in lower:
-                app_candidate = lower[5:].strip()
-                if app_candidate in FAST_APPS:
-                    await self._record_event(task_id, "PLAN", f"Fast Level-1 launch for '{app_candidate}'")
-                    async with self._foreground_lock:
-                        res = await execute_tool("open_application", {"app_name": app_candidate})
-                    await self._complete_task(task_id, f"Opened {res.get('target', app_candidate)}.", res, mode)
-                    return
-
-            # Full dynamic PLAN -> EXECUTE -> OBSERVE -> VERIFY -> RECOVER loop
-            system_prompt = (
-                f"You are Aivo, an autonomous Windows virtual operator running in '{mode}' mode. "
-                "Use the provided tools to actually perform the user's request on Windows. "
-                "Prefer Level 1 native tools, Level 2 UIA tools, and Playwright browser DOM tools before visual fallback. "
-                "After executing an action, verify the result from actual system/window/DOM state. "
-                "Never claim an action succeeded unless a tool returned success."
+            await asyncio.wait_for(
+                self._execute_task_inner(task_id, instruction, mode, auto_approve_confirm, depends_on),
+                timeout=90.0,
             )
-
-            messages: list[dict[str, Any]] = [{"role": "user", "content": cleaned}]
-            max_steps = 10
-            last_provider = "none"
-            last_model = "none"
-
-            for step_idx in range(1, max_steps + 1):
-                await self._pause_events[task_id].wait()
-
-                # Inject any live mid-task user modifications
-                mods = self._pending_modifications.get(task_id)
-                if mods:
-                    while mods:
-                        mod_text = mods.pop(0)
-                        messages.append({"role": "user", "content": f"[USER MODIFICATION]: {mod_text}"})
-
-                await self._record_event(task_id, "PLAN", f"Reasoning step {step_idx}/{max_steps}...")
-                turn = await model_router.generate_with_tools(
-                    messages=messages,
-                    tools=TOOL_DEFINITIONS,
-                    system_instruction=system_prompt,
-                )
-                last_provider = turn.provider
-                last_model = turn.model
-
-                if not turn.tool_calls:
-                    final_text = turn.text or "Task completed."
-                    await self._record_event(
-                        task_id,
-                        "VERIFY",
-                        f"Verified via {turn.provider} ({turn.model}) in {turn.latency_ms} ms",
-                    )
-                    await self._complete_task(
-                        task_id,
-                        final_text,
-                        {"provider": turn.provider, "model": turn.model, "steps": step_idx},
-                        mode,
-                    )
-                    return
-
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": turn.text,
-                        "raw_content": turn.raw_content,
-                        "tool_calls": [
-                            {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
-                            for tc in turn.tool_calls
-                        ],
-                    }
-                )
-
-                for tc in turn.tool_calls:
-                    await self._pause_events[task_id].wait()
-                    tier = get_tool_risk(tc.name)
-                    if requires_confirmation(tc.name, auto_approve_confirm=auto_approve_confirm):
-                        approved = await self._await_user_confirmation(task_id, tc.name, tc.arguments, tier)
-                        if not approved:
-                            await db.execute(
-                                "UPDATE tasks SET status = ?, error = ?, updated_at = ? WHERE id = ?",
-                                ("cancelled", f"User denied '{tc.name}'", _utc_now(), task_id),
-                            )
-                            await self._record_event(task_id, "CANCELLED", f"Action '{tc.name}' denied by user.")
-                            return
-
-                    await self._record_event(
-                        task_id,
-                        "EXECUTE",
-                        f"Running {tc.name}({json.dumps(redact_sensitive_fields(tc.arguments))})",
-                    )
-                    result = await self._execute_tool_with_recovery(task_id, tc.name, tc.arguments)
-
-                    await self._record_event(
-                        task_id,
-                        "OBSERVE",
-                        f"Tool '{tc.name}' returned result",
-                        {"tool": tc.name, "result": result},
-                    )
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tc.id,
-                            "name": tc.name,
-                            "content": json.dumps(result, default=str)[:4000],
-                        }
-                    )
-
-            await self._complete_task(
-                task_id,
-                "Reached maximum autonomous planning steps.",
-                {"provider": last_provider, "model": last_model, "steps": max_steps},
-                mode,
+        except asyncio.TimeoutError:
+            await db.execute(
+                "UPDATE tasks SET status = ?, error = ?, updated_at = ? WHERE id = ?",
+                ("failed", "Task timed out after 90s", _utc_now(), task_id),
             )
-
+            await self._record_event(task_id, "FAILED", "Task timed out after 90s")
+            await self._emit_orb_state("error", "Task timed out")
         except asyncio.CancelledError:
             await db.execute(
                 "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
@@ -428,10 +406,154 @@ class AivoCore:
                 ("failed", str(exc), _utc_now(), task_id),
             )
             await self._record_event(task_id, "FAILED", str(exc))
+            await self._emit_orb_state("error", "Task failed")
         finally:
             self._active_tasks.pop(task_id, None)
             self._pause_events.pop(task_id, None)
             self._pending_modifications.pop(task_id, None)
+
+    async def _execute_task_inner(
+        self,
+        task_id: str,
+        instruction: str,
+        mode: str,
+        auto_approve_confirm: bool,
+        depends_on: Optional[str],
+    ) -> None:
+        if depends_on:
+            ok = await self._wait_for_dependency(task_id, depends_on)
+            if not ok:
+                await db.execute(
+                    "UPDATE tasks SET status = ?, error = ?, updated_at = ? WHERE id = ?",
+                    ("cancelled", f"Dependency '{depends_on}' did not complete", _utc_now(), task_id),
+                )
+                return
+
+        await db.execute("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?", ("running", _utc_now(), task_id))
+        cleaned = re.sub(r"^(hey|hi|ok)\s+aivo[,!\s]*", "", instruction.strip(), flags=re.IGNORECASE).strip()
+        lower = cleaned.lower().rstrip(".!")
+
+        if lower in ("system status", "check system", "system metrics"):
+            await self._emit_orb_state("executing", "Checking system...")
+            metrics = sys_native.get_system_metrics()
+            summary = (
+                f"CPU {metrics['cpu_percent']}% | RAM {metrics['ram_used_gb']}/{metrics['ram_total_gb']} GB "
+                f"({metrics['ram_percent']}%)"
+            )
+            await self._complete_task(task_id, summary, metrics, mode)
+            return
+
+        if lower.startswith("open ") and " and " not in lower and " then " not in lower:
+            app_candidate = lower[5:].strip()
+            if app_candidate in FAST_APPS:
+                await self._emit_orb_state("executing", f"Opening {app_candidate}...")
+                async with self._foreground_lock:
+                    res = await execute_tool("open_application", {"app_name": app_candidate})
+                await self._complete_task(task_id, f"Opened {app_candidate}.", res, mode)
+                return
+
+        system_prompt = (
+            f"You are Aivo, an autonomous Windows virtual operator running in '{mode}' mode. "
+            "Use the provided tools to actually perform the user's request on Windows. "
+            "Prefer Level 1 native tools, Level 2 UIA tools, and Playwright browser DOM tools before visual fallback. "
+            "After executing an action, verify the result from actual system/window/DOM state. "
+            "Never claim an action succeeded unless a tool returned success."
+        )
+
+        messages: list[dict[str, Any]] = [{"role": "user", "content": cleaned}]
+        max_steps = 10
+        last_provider = "none"
+        last_model = "none"
+
+        for step_idx in range(1, max_steps + 1):
+            await self._pause_events[task_id].wait()
+
+            mods = self._pending_modifications.get(task_id)
+            if mods:
+                while mods:
+                    mod_text = mods.pop(0)
+                    messages.append({"role": "user", "content": f"[USER MODIFICATION]: {mod_text}"})
+
+            await self._emit_orb_state("thinking", "Thinking...")
+            await self._record_event(task_id, "PLAN", f"Reasoning step {step_idx}/{max_steps}...")
+            turn = await model_router.generate_with_tools(
+                messages=messages,
+                tools=TOOL_DEFINITIONS,
+                system_instruction=system_prompt,
+            )
+            last_provider = turn.provider
+            last_model = turn.model
+
+            if not turn.tool_calls:
+                final_text = turn.text or "Task completed."
+                await self._record_event(
+                    task_id,
+                    "VERIFY",
+                    f"Verified via {turn.provider} ({turn.model}) in {turn.latency_ms} ms",
+                )
+                await self._complete_task(
+                    task_id,
+                    final_text,
+                    {"provider": turn.provider, "model": turn.model, "steps": step_idx},
+                    mode,
+                )
+                return
+
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": turn.text,
+                    "raw_content": turn.raw_content,
+                    "tool_calls": [
+                        {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                        for tc in turn.tool_calls
+                    ],
+                }
+            )
+
+            for tc in turn.tool_calls:
+                await self._pause_events[task_id].wait()
+                tier = get_tool_risk(tc.name)
+                if requires_confirmation(tc.name, auto_approve_confirm=auto_approve_confirm):
+                    approved = await self._await_user_confirmation(task_id, tc.name, tc.arguments, tier)
+                    if not approved:
+                        await db.execute(
+                            "UPDATE tasks SET status = ?, error = ?, updated_at = ? WHERE id = ?",
+                            ("cancelled", f"User denied '{tc.name}'", _utc_now(), task_id),
+                        )
+                        await self._record_event(task_id, "CANCELLED", f"Action '{tc.name}' denied by user.")
+                        await self._emit_orb_state("idle", "Ready to help")
+                        return
+
+                await self._emit_orb_state("executing", "Working on it...")
+                await self._record_event(
+                    task_id,
+                    "EXECUTE",
+                    f"Running {tc.name}({json.dumps(redact_sensitive_fields(tc.arguments))})",
+                )
+                result = await self._execute_tool_with_recovery(task_id, tc.name, tc.arguments)
+
+                await self._record_event(
+                    task_id,
+                    "OBSERVE",
+                    f"Tool '{tc.name}' returned result",
+                    {"tool": tc.name, "result": result},
+                )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "name": tc.name,
+                        "content": json.dumps(result, default=str)[:4000],
+                    }
+                )
+
+        await self._complete_task(
+            task_id,
+            "Reached maximum autonomous planning steps.",
+            {"provider": last_provider, "model": last_model, "steps": max_steps},
+            mode,
+        )
 
     async def _complete_task(
         self, task_id: str, summary: str, payload: dict[str, Any], mode: str
@@ -441,8 +563,10 @@ class AivoCore:
             ("completed", summary, _utc_now(), task_id),
         )
         await self._record_event(task_id, "COMPLETE", summary, payload)
-        if mode == "voice" or self.voice_feedback_enabled:
-            aivo_voice.speak(summary[:220])
+        await self._save_conversation("assistant", summary)
+        if self.voice_feedback_enabled or mode == "voice":
+            aivo_voice.speak(summary[:240])
+        await self._emit_orb_state("idle", "Task completed")
 
 
 aivo_core = AivoCore()

@@ -26,11 +26,13 @@ logging.basicConfig(level=getattr(logging, settings.aivo_log_level.upper(), logg
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    import asyncio
+
     await db.connect()
+    aivo_voice.set_state_callback(aivo_core.emit, asyncio.get_running_loop())
     yield
     await aivo_voice.stop_listening()
     await browser_engine.close()
-    yield_done = True
     await db.close()
 
 
@@ -114,6 +116,23 @@ async def remove_provider_key(provider: str) -> dict[str, Any]:
     delete_api_key(provider)
     model_router.refresh_configuration()
     return {"status": "deleted", "provider": provider}
+
+
+@app.post("/api/providers/{provider}/test")
+async def test_provider(provider: str) -> dict[str, Any]:
+    return await model_router.test_provider(provider)
+
+
+@app.post("/api/chat")
+async def chat_or_task(req: TaskRequest) -> dict[str, Any]:
+    if not req.instruction.strip():
+        raise HTTPException(status_code=400, detail="Instruction cannot be empty")
+    return await aivo_core.handle_user_input(req.instruction, mode=req.mode, speak_reply=True)
+
+
+@app.get("/api/conversations")
+async def list_conversations() -> list[dict[str, Any]]:
+    return await db.fetch_all("SELECT * FROM conversations ORDER BY id DESC LIMIT 40")
 
 
 @app.get("/api/tasks")
@@ -254,6 +273,22 @@ async def voice_ptt_stop() -> dict[str, Any]:
 async def voice_wake_word(enabled: bool) -> dict[str, Any]:
     aivo_voice.wake_word_enabled = enabled
     return {"wake_word_enabled": aivo_voice.wake_word_enabled}
+
+
+@app.post("/api/voice/test-voice")
+async def voice_test_tts() -> dict[str, Any]:
+    return aivo_voice.test_voice()
+
+
+@app.post("/api/voice/test-mic")
+async def voice_test_mic() -> dict[str, Any]:
+    return aivo_voice.test_microphone()
+
+
+@app.post("/api/voice/language/{lang}")
+async def voice_set_language(lang: str) -> dict[str, Any]:
+    aivo_voice.language_hint = None if lang == "auto" else lang
+    return {"language_hint": aivo_voice.language_hint or "auto"}
 
 
 @app.websocket("/ws/events")

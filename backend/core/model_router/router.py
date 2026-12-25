@@ -65,7 +65,7 @@ class ModelRouter:
             "groq": ProviderStatus(
                 name="groq",
                 configured=bool(get_api_key("groq")),
-                default_model="llama-3.3-70b-versatile",
+                default_model="llama-3.1-8b-instant",
             ),
             "openrouter": ProviderStatus(
                 name="openrouter",
@@ -538,6 +538,95 @@ class ModelRouter:
             }
             for st in self.providers.values()
         ]
+
+    async def test_provider(self, provider: str) -> dict[str, Any]:
+        """Test a single provider live and discover available models."""
+        p = provider.lower().strip()
+        if p not in self.providers:
+            return {"status": "error", "provider": p, "error": "Unknown provider"}
+        self.refresh_configuration()
+        if p != "ollama" and not self.providers[p].configured:
+            return {"status": "error", "provider": p, "error": "API key not configured"}
+
+        start = time.perf_counter()
+        try:
+            if p == "gemini":
+                from google import genai
+
+                client = genai.Client(api_key=get_api_key("gemini"))
+                models = [m.name for m in client.models.list() if "gemini" in (m.name or "").lower()][:8]
+                resp = await self._call_gemini("Reply with OK.", "")
+                return {
+                    "status": "ok",
+                    "provider": p,
+                    "model": self.providers[p].default_model,
+                    "latency_ms": round((time.perf_counter() - start) * 1000.0, 2),
+                    "reply": resp[:60],
+                    "discovered_models": models,
+                }
+            if p == "groq":
+                key = get_api_key("groq") or ""
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    m_res = await client.get(
+                        "https://api.groq.com/openai/v1/models",
+                        headers={"Authorization": f"Bearer {key}"},
+                    )
+                    m_res.raise_for_status()
+                    models = [m["id"] for m in m_res.json().get("data", [])][:8]
+                    chat_models = [m for m in models if "whisper" not in m.lower() and "guard" not in m.lower()]
+                    if chat_models and self.providers["groq"].default_model not in chat_models:
+                        self.providers["groq"].default_model = chat_models[0]
+                resp = await self._call_openai_compat(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    key,
+                    self.providers["groq"].default_model,
+                    "Reply with OK.",
+                    "",
+                )
+                return {
+                    "status": "ok",
+                    "provider": p,
+                    "model": self.providers["groq"].default_model,
+                    "latency_ms": round((time.perf_counter() - start) * 1000.0, 2),
+                    "reply": resp[:60],
+                    "discovered_models": models,
+                }
+            if p == "openrouter":
+                key = get_api_key("openrouter") or ""
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    m_res = await client.get("https://openrouter.ai/api/v1/models")
+                    free_models = [
+                        m["id"] for m in m_res.json().get("data", []) if str(m.get("id", "")).endswith(":free")
+                    ][:8]
+                    if free_models and self.providers["openrouter"].default_model not in free_models:
+                        self.providers["openrouter"].default_model = free_models[0]
+                resp = await self._call_openai_compat(
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    key,
+                    self.providers["openrouter"].default_model,
+                    "Reply with OK.",
+                    "",
+                )
+                return {
+                    "status": "ok",
+                    "provider": p,
+                    "model": self.providers["openrouter"].default_model,
+                    "latency_ms": round((time.perf_counter() - start) * 1000.0, 2),
+                    "reply": resp[:60],
+                    "discovered_models": free_models,
+                }
+            resp = await self._call_ollama("Reply with OK.", "")
+            return {
+                "status": "ok",
+                "provider": p,
+                "model": self.providers["ollama"].default_model,
+                "latency_ms": round((time.perf_counter() - start) * 1000.0, 2),
+                "reply": resp[:60],
+            }
+        except Exception as exc:
+            self.providers[p].healthy = False
+            self.providers[p].last_error = str(exc)
+            return {"status": "error", "provider": p, "error": str(exc)}
 
 
 model_router = ModelRouter()

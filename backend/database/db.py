@@ -44,6 +44,14 @@ CREATE TABLE IF NOT EXISTS memories (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS conversations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    language TEXT NOT NULL DEFAULT 'en',
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS audit_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     action TEXT NOT NULL,
@@ -67,6 +75,15 @@ class Database:
         self.conn = await aiosqlite.connect(str(self.db_path))
         self.conn.row_factory = aiosqlite.Row
         await self.conn.executescript(SCHEMA_SQL)
+        # Recover any orphaned tasks left non-terminal from a previous process crash/restart
+        await self.conn.execute(
+            """
+            UPDATE tasks
+            SET status = 'failed',
+                error = COALESCE(error, 'Interrupted by backend restart')
+            WHERE status IN ('queued', 'planning', 'running', 'paused', 'awaiting_confirmation')
+            """
+        )
         await self.conn.commit()
 
     async def close(self) -> None:

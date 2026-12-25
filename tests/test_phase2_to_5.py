@@ -86,10 +86,10 @@ async def test_voice_transcript_interruption_and_cancel() -> None:
     core = AivoCore()
     try:
         res_stop = await core.handle_voice_transcript("Hey Aivo, stop speaking")
-        assert res_stop == {"action": "speech_interrupted"}
+        assert res_stop is not None and res_stop["action"] == "speech_interrupted"
 
         res_cancel = await core.handle_voice_transcript("Hey Aivo, cancel task")
-        assert res_cancel == {"action": "tasks_cancelled"}
+        assert res_cancel is not None and res_cancel["action"] == "tasks_cancelled"
     finally:
         await db.close()
 
