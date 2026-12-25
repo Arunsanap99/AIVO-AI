@@ -1,4 +1,4 @@
-"""Tests for Orb UI backend support, hallucination filtering, conversational routing, and stale task recovery."""
+"""Tests for Gemini Live Indian male voice, Orb UI backend support, conversational routing, and stale task recovery."""
 
 from __future__ import annotations
 
@@ -8,22 +8,16 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.api.main import app
-from backend.core.aivo_core.orchestrator import AivoCore, is_actionable_command
+from backend.core.aivo_core.orchestrator import is_actionable_command
 from backend.database.db import Database
-from backend.engines.aivo_voice.voice import AivoVoice
+from backend.engines.aivo_voice.voice import AivoVoice, GEMINI_INDIAN_MALE_VOICE
 
 
-def test_hallucination_and_duplicate_filtering() -> None:
+def test_gemini_live_indian_male_voice_config() -> None:
     voice = AivoVoice()
-    assert voice.should_accept_utterance("Thank you.") == (False, "")
-    assert voice.should_accept_utterance("thanks for watching") == (False, "")
-    assert voice.should_accept_utterance("...") == (False, "")
-
-    ok1, txt1 = voice.should_accept_utterance("Open Chrome")
-    assert ok1 is True and txt1 == "Open Chrome"
-    # Duplicate within 3s rejected
-    ok2, _ = voice.should_accept_utterance("Open Chrome")
-    assert ok2 is False
+    status = voice.get_status()
+    assert GEMINI_INDIAN_MALE_VOICE in status["voice_name"]
+    assert status["voice_name"] == "Gemini Live (en-in-assistant-4)"
 
 
 def test_conversational_vs_actionable_classification() -> None:
@@ -43,7 +37,6 @@ async def test_stale_task_recovery_on_startup(tmp_path: Path) -> None:
     )
     await test_db.close()
 
-    # Reconnect simulates backend restart
     await test_db.connect()
     try:
         row = await test_db.fetch_one("SELECT status, error FROM tasks WHERE id = 'stale1'")
@@ -59,6 +52,7 @@ def test_voice_diagnostic_endpoints_and_chat() -> None:
         res_tv = client.post("/api/voice/test-voice")
         assert res_tv.status_code == 200
         assert res_tv.json()["status"] == "ok"
+        assert "en-in-assistant-4" in res_tv.json()["voice"]
 
         res_ts = client.post("/api/voice/test-speaker")
         assert res_ts.status_code == 200
@@ -75,13 +69,8 @@ def test_voice_diagnostic_endpoints_and_chat() -> None:
         assert "help" in data["reply"].lower()
 
 
-def test_indian_male_voice_selection_and_livekit_token() -> None:
+def test_livekit_token_and_diagnostics_endpoint() -> None:
     from backend.engines.aivo_voice.livekit_bridge import livekit_bridge
-
-    voice = AivoVoice()
-    assert voice._select_indian_male_voice("Hello!", "en") == "hi-IN-MadhurNeural"
-    assert voice._select_indian_male_voice("नमस्ते", "hi") == "hi-IN-MadhurNeural"
-    assert voice._select_indian_male_voice("नमस्कार", "mr") == "hi-IN-MadhurNeural"
 
     if livekit_bridge.is_configured():
         jwt = livekit_bridge.create_token()

@@ -17,30 +17,12 @@ from backend.engines.aivo_voice.voice import AivoVoice
 from backend.engines.system_control import native as sys_native
 
 
-def test_voice_echo_guard_and_wake_word_followup() -> None:
+def test_voice_ptt_and_diagnostics_state() -> None:
     voice = AivoVoice()
-    voice._last_spoken_text = "I have opened Google Chrome for you."
-    voice._last_spoken_end_ts = time.time()
-
-    # Self-echo must be rejected
-    assert voice.is_self_echo("I have opened Google Chrome for you") is True
-    accepted_echo, _ = voice.should_accept_utterance("I have opened Google Chrome for you")
-    assert accepted_echo is False
-
-    # Wake word mode: requires "Hey Aivo" initially, then allows follow-ups in 30s window
-    voice.wake_word_enabled = True
-    voice._last_interaction_ts = 0.0
-    ok_no_wake, _ = voice.should_accept_utterance("open notepad")
-    assert ok_no_wake is False
-
-    ok_wake, cmd = voice.should_accept_utterance("Hey Aivo, open notepad")
-    assert ok_wake is True
-    assert cmd == "open notepad"
-
-    # Follow-up without wake word succeeds inside conversation window
-    ok_followup, cmd2 = voice.should_accept_utterance("search for notes")
-    assert ok_followup is True
-    assert cmd2 == "search for notes"
+    assert voice.start_push_to_talk()["status"] == "ptt_recording"
+    assert voice.muted is False
+    voice.record_diagnostic("STT", "Open Chrome", 120.0)
+    assert len(voice.get_diagnostics()["events"]) == 1
 
 
 def test_microphone_device_enumeration() -> None:

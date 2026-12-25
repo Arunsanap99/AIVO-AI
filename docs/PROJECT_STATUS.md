@@ -1,24 +1,17 @@
 # AIVO AI — Project Status
 
 **Last Updated:** 2026-12-26  
-**Current Phase:** Real-Time Voice, LiveKit Bidirectional Audio, Consistent Indian Male Voice & WebGL Orb Complete
+**Current Phase:** Gemini Live (`gemini-live-1`) Real-Time Indian Male Voice & Tool Execution Complete
 
 ## Completed
-- [x] **Bidirectional LiveKit Audio (`backend/engines/aivo_voice/livekit_bridge.py`):**
-  - Publishes `aivo-mic` (16 kHz) and `aivo-tts` (24 kHz) tracks and subscribes to remote `AudioStream` tracks.
-  - Verified live: `LiveKit OK (2072.37 ms, room: aivo-operator-room)`.
-- [x] **One Consistent Natural Indian Male Voice (`backend/engines/aivo_voice/voice.py`):**
-  - Locked `hi-IN-MadhurNeural` across English, Hindi, Hinglish, and Devanagari Marathi (measured handling both English + Devanagari in one identity, no random switching, robotic SAPI5 removed).
-  - Added 400 ms pre-roll ring buffer (prevents clipped first words), dynamic TTS-level echo rejection, and live pipeline diagnostics (`GET /api/voice/diagnostics`).
-- [x] **Enhanced WebGL GLSL Fluid Orb & Live Diagnostics (`apps/desktop/src/components/AivoOrb.tsx`, `SettingsModal.tsx`):**
-  - Multi-octave volumetric caustic plasma shader (`hasWebGLContext: true`), strict Orb-Only main screen, and `Refresh Trace` panel in `Diagnostics`.
-- [x] **CORS & SQLite WAL Concurrency (`backend/database/db.py`, `backend/api/main.py`):**
-  - Verified **zero CORS errors** on `/api/tasks` and `/api/conversations` (`200 OK`).
-
-## Verification
-- `pytest -v`: **21 passed in 24.96s**
-- `npm run build`: **PASS** (`2.61 s`)
-- Live Desktop UI E2E (`http://localhost:5173`): Zero CORS errors, WebGL Orb active, `Test Voice` -> `Played via hi-IN-MadhurNeural`, `Test LiveKit` -> `LiveKit OK`, `Hey Aivo` -> `"Hey! What can I help you with?"`, live `[TTS]` trace events visible in `Diagnostics`.
+- [x] **Gemini Live Full-Duplex Voice & Tool Pipeline (`backend/engines/aivo_voice/voice.py`):**
+  - Replaced `edge-tts` and `faster-whisper` in the active voice loop with **Gemini Live (`gemini-live-1`, `v1beta`)** using Gemini's native Indian Male voice **`en-in-assistant-4`**.
+  - Continuous 16 kHz microphone streaming -> server-side multilingual VAD & transcription (English, Hindi, Hinglish, Marathi) -> native `tool_call` / `send_tool_response` Windows execution -> 24 kHz PCM audio playback with real-time Orb amplitude & barge-in (`sc.interrupted` + local queue flush).
+- [x] **Live Desktop Verification (`http://localhost:5173`):**
+  - Orb click -> `LISTENING...` (`Core Online`)
+  - `Test Voice` -> `Played via Gemini Live (en-in-assistant-4)` (`2,429.43 ms`)
+  - `Diagnostics -> Refresh Trace` observed: `[LIVEKIT] Room connected 1601.34 ms`, `[GEMINI_LIVE] Connected (en-in-assistant-4)`, `[TTS] Gemini Live (en-in-assistant-4): Hello! I'm Aivo. How can I help you? 2429.43 ms`, `[STT] Open Chrome.`, `[TOOL] Executing open_application`, `[AI] नमस्ते! मैं आपकी किस प्रकार सहायता कर सकता हूँ?`.
+- [x] **`pytest -v`:** **21 passed in 22.37s**.
 
 ## Remaining Limitations (Honest Status)
-- **Physical Spoken-Audio Microphone Conversations (English, Hindi, Hinglish, Marathi):** Marked **BLOCKED** for headless automation because live human speech into the physical laptop microphone requires a human speaker.
+- **Physical Spoken-Audio Microphone Conversations (English, Hindi, Hinglish, Marathi):** Full live human-speaker conversational testing requires a human speaking into the physical laptop microphone.

@@ -1,56 +1,32 @@
-"""Aivo Voice: Single Consistent Indian Male Voice (Madhur), Pre-Roll Buffer, Echo Guard, LiveKit, and Diagnostics."""
+"""Aivo Voice: Gemini Live (gemini-live-1) Real-Time Bidirectional Indian Male Voice & Tool Pipeline."""
 
 from __future__ import annotations
 
 import asyncio
 from collections import deque
-import difflib
-import io
 import logging
-import os
 import queue
-import re
 import threading
 import time
 from typing import Any, Awaitable, Callable, Optional
 
 import numpy as np
 
-from backend.config import BASE_DIR
 from backend.engines.aivo_voice.livekit_bridge import livekit_bridge
 from backend.security.credentials import get_api_key
 
 logger = logging.getLogger("aivo.voice")
 
-MODELS_DIR = BASE_DIR / "models" / "whisper"
-os.environ.setdefault("HF_HOME", str(BASE_DIR / ".cache" / "huggingface"))
+GEMINI_LIVE_MODEL = "gemini-live-1"
+GEMINI_INDIAN_MALE_VOICE = "en-in-assistant-4"
 
 TranscriptCallback = Callable[[str, str], Awaitable[None]]
 StateCallback = Callable[[dict[str, Any]], Awaitable[None]]
-
-# Single consistent Indian Male neural voice identity across English, Hindi, Hinglish, and Marathi
-CONSISTENT_INDIAN_MALE_VOICE = "hi-IN-MadhurNeural"
-
-_HALLUCINATION_PHRASES = {
-    "thank you",
-    "thank you.",
-    "thanks for watching",
-    "thanks for watching.",
-    "bye",
-    "bye.",
-    "you",
-    "subtitles by",
-    "amara.org",
-}
-
-
-def _split_sentences(text: str) -> list[str]:
-    parts = [p.strip() for p in re.split(r"(?<=[.!?।])\s+", text.strip()) if p.strip()]
-    return parts or [text.strip()]
+ToolExecutorCallback = Callable[[str, dict[str, Any]], Awaitable[Any]]
 
 
 class AivoVoice:
-    """Real-time, non-blocking voice pipeline with one consistent Indian male voice and full diagnostics."""
+    """Real-time full-duplex Gemini Live voice engine with one consistent Indian male voice."""
 
     def __init__(self) -> None:
         self.listening: bool = False
@@ -58,52 +34,44 @@ class AivoVoice:
         self.muted: bool = False
         self.wake_word_enabled: bool = False
         self.push_to_talk_active: bool = False
-        self.conversation_window_seconds: float = 30.0
         self.sample_rate: int = 16000
-        self.language_hint: Optional[str] = None  # None = auto (EN/HI/Hinglish/MR)
+        self.output_sample_rate: int = 24000
+        self.language_hint: Optional[str] = None
         self.mic_level: float = 0.0
         self.tts_level: float = 0.0
 
-        self._whisper_model: Any = None
         self._listen_task: Optional[asyncio.Task[Any]] = None
         self._on_transcript: Optional[TranscriptCallback] = None
         self._on_state: Optional[StateCallback] = None
+        self._tool_executor: Optional[ToolExecutorCallback] = None
+        self._tool_declarations: list[dict[str, Any]] = []
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._live_session: Any = None
 
-        self._tts_queue: queue.Queue[Optional[tuple[str, str]]] = queue.Queue()
-        self._tts_thread: Optional[threading.Thread] = None
+        self._audio_out_q: queue.Queue[Optional[np.ndarray]] = queue.Queue()
+        self._player_thread: Optional[threading.Thread] = None
         self._barge_in_event = threading.Event()
         self._last_barge_in_ms: float = 0.0
         self._last_tts_latency_ms: float = 0.0
         self._last_stt_latency_ms: float = 0.0
         self._last_tts_error: Optional[str] = None
-        self._active_voice_name: str = CONSISTENT_INDIAN_MALE_VOICE
-
-        self._last_spoken_text: str = ""
-        self._last_spoken_end_ts: float = 0.0
-        self._last_interaction_ts: float = 0.0
-        self._last_transcript: str = ""
-        self._last_transcript_ts: float = 0.0
-        self._ptt_frames: list[np.ndarray] = []
-        self._reconnect_attempts: int = 0
         self._last_mic_error: Optional[str] = None
+        self._last_spoken_end_ts: float = 0.0
+        self._active_voice_name: str = GEMINI_INDIAN_MALE_VOICE
         self._diagnostics_log: deque[dict[str, Any]] = deque(maxlen=40)
 
+    def configure_tools(self, declarations: list[dict[str, Any]], executor: ToolExecutorCallback) -> None:
+        self._tool_declarations = declarations
+        self._tool_executor = executor
+
     def record_diagnostic(self, stage: str, detail: str, latency_ms: Optional[float] = None) -> None:
-        entry: dict[str, Any] = {
-            "ts": round(time.time(), 2),
-            "stage": stage,
-            "detail": detail[:160],
-        }
+        entry: dict[str, Any] = {"ts": round(time.time(), 2), "stage": stage, "detail": detail[:160]}
         if latency_ms is not None:
             entry["latency_ms"] = round(latency_ms, 2)
         self._diagnostics_log.append(entry)
 
     def get_diagnostics(self) -> dict[str, Any]:
-        return {
-            "status": self.get_status(),
-            "events": list(self._diagnostics_log),
-        }
+        return {"status": self.get_status(), "events": list(self._diagnostics_log)}
 
     def set_state_callback(self, cb: Optional[StateCallback], loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
         self._on_state = cb
@@ -114,45 +82,26 @@ class AivoVoice:
         if self._on_state and self._loop and not self._loop.is_closed():
             asyncio.run_coroutine_threadsafe(self._on_state(payload), self._loop)
 
-    def _select_indian_male_voice(self, text: str = "", language: Optional[str] = None) -> str:
-        """Always return the single consistent Indian male voice identity (no random voice switching)."""
-        return CONSISTENT_INDIAN_MALE_VOICE
+    def _ensure_player_thread(self) -> None:
+        if self._player_thread is not None and self._player_thread.is_alive():
+            return
+        self._player_thread = threading.Thread(target=self._audio_player_loop, daemon=True, name="aivo-gemini-audio-out")
+        self._player_thread.start()
 
-    async def _synthesize_edge_pcm(self, text: str, voice_name: str) -> tuple[np.ndarray, int]:
-        import av
-        import edge_tts
-
-        communicate = edge_tts.Communicate(text, voice_name, rate="+0%", pitch="-2Hz")
-        mp3_buf = io.BytesIO()
-        async for chunk in communicate.stream():
-            if self._barge_in_event.is_set():
-                return np.zeros(0, dtype="float32"), 24000
-            if chunk["type"] == "audio":
-                mp3_buf.write(chunk["data"])
-
-        mp3_buf.seek(0)
-        container = av.open(mp3_buf, format="mp3")
-        resampler = av.AudioResampler(format="flt", layout="mono", rate=24000)
-        chunks: list[np.ndarray] = []
-        for frame in container.decode(audio=0):
-            for resampled in resampler.resample(frame):
-                chunks.append(resampled.to_ndarray().reshape(-1).astype("float32"))
-        container.close()
-        pcm = np.concatenate(chunks) if chunks else np.zeros(0, dtype="float32")
-        return pcm, 24000
-
-    def _play_pcm_with_barge_in(self, pcm: np.ndarray, sample_rate: int) -> None:
+    def _audio_player_loop(self) -> None:
         import sounddevice as sd
 
-        if len(pcm) == 0:
-            return
-        block = int(sample_rate * 0.035)  # 35ms frames
-        with sd.OutputStream(samplerate=sample_rate, channels=1, dtype="float32") as stream:
-            for idx in range(0, len(pcm), block):
-                if self._barge_in_event.is_set():
-                    stream.abort()
+        stream = None
+        try:
+            stream = sd.OutputStream(samplerate=self.output_sample_rate, channels=1, dtype="float32")
+            stream.start()
+            while True:
+                chunk = self._audio_out_q.get()
+                if chunk is None:
                     break
-                chunk = pcm[idx : idx + block]
+                if self._barge_in_event.is_set() or len(chunk) == 0:
+                    continue
+                self.speaking = True
                 rms = float(np.sqrt(np.mean(np.square(chunk))))
                 self.tts_level = round(min(1.0, rms * 5.0), 3)
                 self._emit_state_threadsafe(
@@ -160,76 +109,123 @@ class AivoVoice:
                 )
                 if livekit_bridge.connected and self._loop and not self._loop.is_closed():
                     asyncio.run_coroutine_threadsafe(
-                        livekit_bridge.publish_pcm_int16(chunk, sample_rate, is_tts=True),
+                        livekit_bridge.publish_pcm_int16(chunk, self.output_sample_rate, is_tts=True),
                         self._loop,
                     )
                 stream.write(chunk.reshape(-1, 1))
+                if self._audio_out_q.empty():
+                    self.speaking = False
+                    self.tts_level = 0.0
+                    self._last_spoken_end_ts = time.time()
+                    self._emit_state_threadsafe({"type": "voice_state", "speaking": False, "tts_level": 0.0})
+        except Exception as exc:
+            self._last_tts_error = str(exc)
+            logger.error("Audio playback loop error: %s", exc)
+        finally:
+            self.speaking = False
+            self.tts_level = 0.0
+            if stream is not None:
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
 
-    def _ensure_tts_worker(self) -> None:
-        if self._tts_thread is not None and self._tts_thread.is_alive():
+    def _enqueue_pcm_bytes(self, pcm_bytes: bytes) -> None:
+        if not pcm_bytes or self._barge_in_event.is_set():
             return
-        self._tts_thread = threading.Thread(target=self._tts_worker_loop, daemon=True, name="aivo-tts-worker")
-        self._tts_thread.start()
+        self._ensure_player_thread()
+        pcm_f32 = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        block = int(self.output_sample_rate * 0.04)  # 40ms chunks for responsive barge-in & orb
+        for i in range(0, len(pcm_f32), block):
+            self._audio_out_q.put(pcm_f32[i : i + block])
 
-    def _tts_worker_loop(self) -> None:
-        while True:
-            item = self._tts_queue.get()
-            if item is None:
-                break
-            text, lang = item
-            if not text.strip():
-                continue
-            self._barge_in_event.clear()
-            self._last_spoken_text = text.strip()
-            voice_name = self._select_indian_male_voice(text, lang)
-            self._active_voice_name = voice_name
-            self.speaking = True
-            self._emit_state_threadsafe({"type": "voice_state", "speaking": True, "tts_level": 0.45})
-            t_start = time.perf_counter()
-            first_chunk_logged = False
-            try:
-                for sentence in _split_sentences(text):
-                    if self._barge_in_event.is_set():
-                        break
-                    pcm, sr = asyncio.run(self._synthesize_edge_pcm(sentence, voice_name))
-                    if not first_chunk_logged:
-                        self._last_tts_latency_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
-                        self.record_diagnostic("TTS", f"First audio ({voice_name}): {sentence}", self._last_tts_latency_ms)
-                        first_chunk_logged = True
-                    if not self._barge_in_event.is_set() and len(pcm) > 0:
-                        self._play_pcm_with_barge_in(pcm, sr)
-            except Exception as edge_exc:
-                self._last_tts_error = f"Neural TTS error: {edge_exc}"
-                self.record_diagnostic("TTS_ERROR", str(edge_exc))
-                logger.error("Neural Indian TTS failed: %s", edge_exc)
-            finally:
-                self.speaking = False
-                self.tts_level = 0.0
-                self._last_spoken_end_ts = time.time()
-                self._emit_state_threadsafe({"type": "voice_state", "speaking": False, "tts_level": 0.0})
+    def _build_live_config(self, with_tools: bool = True) -> Any:
+        from google.genai import types
+
+        tools_list = None
+        if with_tools and self._tool_declarations:
+            decls = [
+                types.FunctionDeclaration(
+                    name=t["name"],
+                    description=t["description"],
+                    parameters_json_schema=t["parameters"],
+                )
+                for t in self._tool_declarations
+            ]
+            tools_list = [types.Tool(function_declarations=decls)]
+
+        return types.LiveConnectConfig(
+            response_modalities=[types.Modality.AUDIO],
+            input_audio_transcription=types.AudioTranscriptionConfig(),
+            output_audio_transcription=types.AudioTranscriptionConfig(),
+            speech_config=types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=GEMINI_INDIAN_MALE_VOICE)
+                )
+            ),
+            tools=tools_list,
+            system_instruction=(
+                "You are Aivo, a fast, helpful Indian male virtual operator on Windows. "
+                "You speak naturally with a warm Indian accent and understand English, Hindi, Hinglish, and Marathi. "
+                "When the user asks you to perform a computer action (open apps, type text, search files, browse web, check system), "
+                "ALWAYS call the appropriate tool and then give a brief spoken confirmation of the real result. "
+                "For general questions or greetings, answer concisely in 1-2 sentences."
+            ),
+        )
 
     def speak(self, text: str, async_mode: bool = True, language: Optional[str] = None) -> None:
+        """Speak text using Gemini Live's Indian male voice (en-in-assistant-4)."""
         cleaned = text.strip()
         if not cleaned:
             return
         self._last_tts_error = None
-        if async_mode:
-            self._ensure_tts_worker()
-            self._tts_queue.put((cleaned, language or ""))
-        else:
-            self._barge_in_event.clear()
-            voice_name = self._select_indian_male_voice(cleaned, language)
-            self._active_voice_name = voice_name
-            self.speaking = True
+        self._barge_in_event.clear()
+
+        async def _speak_via_gemini_live() -> None:
+            from google import genai
+
+            api_key = get_api_key("gemini")
+            if not api_key:
+                self._last_tts_error = "Gemini API key not configured"
+                return
+            t0 = time.perf_counter()
+            first_audio = False
             try:
-                pcm, sr = asyncio.run(self._synthesize_edge_pcm(cleaned, voice_name))
-                self._play_pcm_with_barge_in(pcm, sr)
+                client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+                config = self._build_live_config(with_tools=False)
+                async with client.aio.live.connect(model=GEMINI_LIVE_MODEL, config=config) as session:
+                    await session.send_realtime_input(text=f"Speak this exact message naturally: {cleaned}")
+                    async for resp in session.receive():
+                        if self._barge_in_event.is_set():
+                            break
+                        sc = resp.server_content
+                        if not sc:
+                            continue
+                        if sc.model_turn:
+                            for p in sc.model_turn.parts:
+                                if p.inline_data and p.inline_data.data:
+                                    if not first_audio:
+                                        self._last_tts_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                                        self.record_diagnostic(
+                                            "TTS", f"Gemini Live ({GEMINI_INDIAN_MALE_VOICE}): {cleaned}", self._last_tts_latency_ms
+                                        )
+                                        first_audio = True
+                                    self._enqueue_pcm_bytes(p.inline_data.data)
+                        if sc.turn_complete:
+                            break
             except Exception as exc:
                 self._last_tts_error = str(exc)
-                logger.error("Neural Indian TTS failed: %s", exc)
-            finally:
-                self.speaking = False
-                self._last_spoken_end_ts = time.time()
+                self.record_diagnostic("TTS_ERROR", str(exc))
+                logger.error("Gemini Live TTS error: %s", exc)
+
+        if async_mode:
+            if self._loop and not self._loop.is_closed():
+                asyncio.run_coroutine_threadsafe(_speak_via_gemini_live(), self._loop)
+            else:
+                threading.Thread(target=lambda: asyncio.run(_speak_via_gemini_live()), daemon=True).start()
+        else:
+            asyncio.run(_speak_via_gemini_live())
 
     def test_speaker(self) -> dict[str, Any]:
         try:
@@ -250,11 +246,11 @@ class AivoVoice:
     def test_voice(self) -> dict[str, Any]:
         phrase = "Hello! I'm Aivo. How can I help you?"
         try:
-            self.speak(phrase, async_mode=True, language="en")
+            self.speak(phrase, async_mode=True)
             return {
                 "status": "ok",
                 "phrase": phrase,
-                "voice": CONSISTENT_INDIAN_MALE_VOICE,
+                "voice": f"Gemini Live ({GEMINI_INDIAN_MALE_VOICE})",
                 "error": self._last_tts_error,
             }
         except Exception as exc:
@@ -267,11 +263,7 @@ class AivoVoice:
             devices = sd.query_devices()
             inputs = [d["name"] for d in devices if d.get("max_input_channels", 0) > 0]
             default_in = sd.default.device[0] if sd.default.device else None
-            return {
-                "available": len(inputs) > 0,
-                "default_input_index": default_in,
-                "input_devices": inputs,
-            }
+            return {"available": len(inputs) > 0, "default_input_index": default_in, "input_devices": inputs}
         except Exception as exc:
             return {"available": False, "error": str(exc), "input_devices": []}
 
@@ -299,9 +291,9 @@ class AivoVoice:
     def interrupt_speech(self) -> float:
         t0 = time.perf_counter()
         self._barge_in_event.set()
-        while not self._tts_queue.empty():
+        while not self._audio_out_q.empty():
             try:
-                self._tts_queue.get_nowait()
+                self._audio_out_q.get_nowait()
             except queue.Empty:
                 break
         self.speaking = False
@@ -309,135 +301,45 @@ class AivoVoice:
         self._last_spoken_end_ts = time.time()
         latency = round((time.perf_counter() - t0) * 1000.0, 2)
         self._last_barge_in_ms = latency
-        self.record_diagnostic("BARGE_IN", "Speech interrupted by user", latency)
+        self.record_diagnostic("BARGE_IN", "Speech interrupted", latency)
         self._emit_state_threadsafe({"type": "voice_state", "speaking": False, "tts_level": 0.0, "interrupted": True})
         return latency
 
-    def is_self_echo(self, transcript: str) -> bool:
-        if not self._last_spoken_text or (time.time() - self._last_spoken_end_ts) > 3.5:
-            return False
-        t_norm = re.sub(r"\W+", " ", transcript.lower()).strip()
-        s_norm = re.sub(r"\W+", " ", self._last_spoken_text.lower()).strip()
-        if not t_norm or not s_norm:
-            return False
-        if t_norm in s_norm and len(t_norm) > 8:
-            return True
-        return difflib.SequenceMatcher(None, t_norm, s_norm[: len(t_norm) + 20]).ratio() >= 0.72
-
-    def should_accept_utterance(self, transcript: str) -> tuple[bool, str]:
-        cleaned = transcript.strip()
-        stripped_punct = cleaned.lower().strip(" .!?,")
-        if not stripped_punct or len(stripped_punct) < 2:
-            return False, ""
-        if stripped_punct in _HALLUCINATION_PHRASES:
-            return False, ""
-        if self.is_self_echo(cleaned):
-            self.record_diagnostic("ECHO_REJECTED", cleaned)
-            return False, ""
-
-        now = time.time()
-        if cleaned.lower() == self._last_transcript.lower() and (now - self._last_transcript_ts) < 3.0:
-            return False, ""
-        self._last_transcript = cleaned
-        self._last_transcript_ts = now
-
-        has_wake = bool(re.match(r"^(hey|hi|ok)\s+aivo[,!\s]*", cleaned, flags=re.IGNORECASE))
-        if has_wake:
-            stripped = re.sub(r"^(hey|hi|ok)\s+aivo[,!\s]*", "", cleaned, flags=re.IGNORECASE).strip()
-            self._last_interaction_ts = now
-            return True, stripped or "hey aivo"
-        if not self.wake_word_enabled:
-            self._last_interaction_ts = now
-            return True, cleaned
-        if (now - self._last_interaction_ts) <= self.conversation_window_seconds:
-            self._last_interaction_ts = now
-            return True, cleaned
-        return False, ""
-
-    def load_whisper(self, model_size: str = "base") -> Any:
-        if self._whisper_model is not None:
-            return self._whisper_model
-        from faster_whisper import WhisperModel
-
-        MODELS_DIR.mkdir(parents=True, exist_ok=True)
-        self._whisper_model = WhisperModel(
-            model_size,
-            device="cpu",
-            compute_type="int8",
-            download_root=str(MODELS_DIR),
-        )
-        return self._whisper_model
-
-    def unload_whisper(self) -> None:
-        self._whisper_model = None
-
-    def transcribe_audio(self, audio_f32: np.ndarray) -> tuple[str, str]:
-        t0 = time.perf_counter()
-        model = self.load_whisper("base")
-        segments, info = model.transcribe(
-            audio_f32,
-            language=self.language_hint,
-            vad_filter=True,
-            beam_size=1,
-            no_speech_threshold=0.6,
-            log_prob_threshold=-1.0,
-        )
-        valid_parts: list[str] = []
-        for seg in segments:
-            if getattr(seg, "no_speech_prob", 0.0) > 0.6:
-                continue
-            if getattr(seg, "avg_logprob", 0.0) < -1.0:
-                continue
-            txt = seg.text.strip()
-            if txt and txt.lower().strip(" .!?") not in _HALLUCINATION_PHRASES:
-                valid_parts.append(txt)
-        text = " ".join(valid_parts).strip()
-        lang = getattr(info, "language", "unknown")
-        self._last_stt_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        if text:
-            self.record_diagnostic("STT", f"[{lang}] {text}", self._last_stt_latency_ms)
-        return text, lang
-
     def start_push_to_talk(self) -> dict[str, Any]:
-        self._ptt_frames.clear()
         self.push_to_talk_active = True
+        self.muted = False
         if self.speaking:
             self.interrupt_speech()
         return {"status": "ptt_recording"}
 
     async def stop_push_to_talk(self) -> dict[str, Any]:
         self.push_to_talk_active = False
-        if not self._ptt_frames:
-            return {"status": "empty", "transcript": ""}
-        audio_data = np.concatenate(self._ptt_frames)
-        self._ptt_frames.clear()
-        loop = asyncio.get_running_loop()
-        text, lang = await loop.run_in_executor(None, self.transcribe_audio, audio_data)
-        accepted, cleaned = self.should_accept_utterance(text)
-        if accepted and cleaned and self._on_transcript:
-            await self._on_transcript(cleaned, lang)
-        return {"status": "transcribed", "transcript": cleaned if accepted else "", "language": lang}
+        self.muted = True
+        return {"status": "ptt_stopped"}
 
     async def start_listening(self, on_transcript: TranscriptCallback) -> dict[str, Any]:
+        if not get_api_key("gemini"):
+            return {"status": "error", "error": "Gemini API key required for Gemini Live voice"}
         mic_info = self.check_microphone_available()
         if not mic_info.get("available"):
-            self._last_mic_error = mic_info.get("error") or "No microphone input device found"
+            self._last_mic_error = mic_info.get("error") or "No microphone found"
             return {"status": "error", "error": self._last_mic_error}
         if self.listening:
             return {"status": "already_listening"}
+
         self._loop = asyncio.get_running_loop()
         self._on_transcript = on_transcript
         self.listening = True
         self.muted = False
-        self._reconnect_attempts = 0
         if livekit_bridge.is_configured() and not livekit_bridge.connected:
             lk_res = await livekit_bridge.connect(on_event=self._on_state)
             self.record_diagnostic("LIVEKIT", f"Room {lk_res.get('status')}", lk_res.get("connect_latency_ms"))
-        self._listen_task = asyncio.create_task(self._mic_loop())
+        self._listen_task = asyncio.create_task(self._gemini_live_loop())
         self._emit_state_threadsafe({"type": "voice_state", "listening": True, "muted": False})
         return {
             "status": "listening",
-            "sample_rate": self.sample_rate,
+            "mode": "gemini_live",
+            "voice": GEMINI_INDIAN_MALE_VOICE,
             "devices": mic_info["input_devices"],
             "livekit_connected": livekit_bridge.connected,
         }
@@ -452,18 +354,15 @@ class AivoVoice:
         self._emit_state_threadsafe({"type": "voice_state", "listening": False, "mic_level": 0.0})
         return {"status": "stopped"}
 
-    async def _mic_loop(self) -> None:
+    async def _gemini_live_loop(self) -> None:
+        """Full-duplex Gemini Live WebSocket loop: Mic PCM -> Gemini Live -> Tools + 24kHz Indian Male Audio."""
         import sounddevice as sd
+        from google import genai
+        from google.genai import types
 
         loop = asyncio.get_running_loop()
-        chunk_samples = int(self.sample_rate * 0.08)  # 80ms
-        pre_roll: deque[np.ndarray] = deque(maxlen=5)  # 400ms pre-roll prevents clipped first words
-        speech_buffer: list[np.ndarray] = []
-        silence_frames = 0
-        in_speech = False
-        noise_floor = 0.010
-        consecutive_loud = 0
-        last_level_emit = 0.0
+        chunk_samples = int(self.sample_rate * 0.08)  # 80ms PCM frames
+        api_key = get_api_key("gemini") or ""
 
         while self.listening:
             q: asyncio.Queue[np.ndarray] = asyncio.Queue(maxsize=120)
@@ -477,98 +376,110 @@ class AivoVoice:
             def audio_cb(indata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
                 if self.muted:
                     return
-                mono = indata[:, 0].copy()
-                if self.push_to_talk_active:
-                    self._ptt_frames.append(mono)
-                    return
                 try:
-                    loop.call_soon_threadsafe(_enqueue, mono)
+                    loop.call_soon_threadsafe(_enqueue, indata[:, 0].copy())
                 except RuntimeError:
                     pass
 
             try:
-                with sd.InputStream(
-                    samplerate=self.sample_rate,
-                    channels=1,
-                    dtype="float32",
-                    blocksize=chunk_samples,
-                    callback=audio_cb,
-                ):
-                    self._reconnect_attempts = 0
-                    self._last_mic_error = None
-                    while self.listening:
-                        try:
-                            frame = await asyncio.wait_for(q.get(), timeout=2.0)
-                        except asyncio.TimeoutError:
-                            continue
+                client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+                config = self._build_live_config(with_tools=True)
+                async with client.aio.live.connect(model=GEMINI_LIVE_MODEL, config=config) as session:
+                    self._live_session = session
+                    self.record_diagnostic("GEMINI_LIVE", f"Connected ({GEMINI_INDIAN_MALE_VOICE})")
 
-                        if livekit_bridge.connected:
-                            await livekit_bridge.publish_pcm_int16(frame, self.sample_rate, is_tts=False)
+                    async def send_mic_task() -> None:
+                        last_emit = 0.0
+                        with sd.InputStream(
+                            samplerate=self.sample_rate,
+                            channels=1,
+                            dtype="float32",
+                            blocksize=chunk_samples,
+                            callback=audio_cb,
+                        ):
+                            while self.listening:
+                                try:
+                                    frame = await asyncio.wait_for(q.get(), timeout=1.0)
+                                except asyncio.TimeoutError:
+                                    continue
 
-                        if (time.time() - self._last_spoken_end_ts) < 0.50:
-                            continue
+                                rms = float(np.sqrt(np.mean(np.square(frame))))
+                                self.mic_level = round(min(1.0, rms * 12.0), 3)
+                                now = time.time()
+                                if (now - last_emit) > 0.06 and self._on_state:
+                                    last_emit = now
+                                    await self._on_state(
+                                        {
+                                            "type": "audio_level",
+                                            "mic_level": self.mic_level,
+                                            "tts_level": self.tts_level,
+                                            "speaking": self.speaking,
+                                        }
+                                    )
 
-                        rms = float(np.sqrt(np.mean(np.square(frame))))
-                        self.mic_level = round(min(1.0, rms * 12.0), 3)
-                        now = time.time()
-                        if (now - last_level_emit) > 0.06 and self._on_state:
-                            last_level_emit = now
-                            await self._on_state(
-                                {
-                                    "type": "audio_level",
-                                    "mic_level": self.mic_level,
-                                    "tts_level": self.tts_level,
-                                    "speaking": self.speaking,
-                                }
-                            )
+                                if livekit_bridge.connected:
+                                    await livekit_bridge.publish_pcm_int16(frame, self.sample_rate, is_tts=False)
 
-                        threshold = (
-                            max(0.045, noise_floor * 3.2, self.tts_level * 0.25)
-                            if self.speaking
-                            else max(0.018, noise_floor * 2.4)
-                        )
+                                # Echo guard while AIVO is speaking: only forward strong human barge-in
+                                if self.speaking and rms < max(0.045, self.tts_level * 0.25):
+                                    continue
 
-                        if rms > threshold:
-                            consecutive_loud += 1
-                            if not in_speech and (not self.speaking or consecutive_loud >= 2):
-                                in_speech = True
-                                speech_buffer.extend(pre_roll)
-                                pre_roll.clear()
-                                if self.speaking:
+                                pcm_i16 = (np.clip(frame, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+                                await session.send_realtime_input(
+                                    audio=types.Blob(data=pcm_i16, mime_type="audio/pcm;rate=16000")
+                                )
+
+                    async def receive_live_task() -> None:
+                        while self.listening:
+                            async for resp in session.receive():
+                                if not self.listening:
+                                    break
+                                if resp.tool_call and resp.tool_call.function_calls:
+                                    responses = []
+                                    for fc in resp.tool_call.function_calls:
+                                        self.record_diagnostic("TOOL", f"Executing {fc.name}")
+                                        self._emit_state_threadsafe({"type": "orb_state", "state": "executing", "status_text": "Working on it..."})
+                                        if self._tool_executor:
+                                            result = await self._tool_executor(fc.name, dict(fc.args or {}))
+                                        else:
+                                            result = {"status": "error", "error": "No tool executor wired"}
+                                        responses.append(
+                                            types.FunctionResponse(
+                                                id=fc.id,
+                                                name=fc.name,
+                                                response={"result": result},
+                                            )
+                                        )
+                                    await session.send_tool_response(function_responses=responses)
+                                    continue
+
+                                sc = resp.server_content
+                                if not sc:
+                                    continue
+                                if sc.interrupted:
                                     self.interrupt_speech()
-                            silence_frames = 0
-                            if in_speech:
-                                speech_buffer.append(frame)
-                        else:
-                            consecutive_loud = 0
-                            if in_speech:
-                                speech_buffer.append(frame)
-                                silence_frames += 1
-                                if silence_frames >= 5:  # 400ms fast endpointing
-                                    audio_data = np.concatenate(speech_buffer)
-                                    speech_buffer.clear()
-                                    in_speech = False
-                                    silence_frames = 0
-                                    if len(audio_data) >= int(self.sample_rate * 0.35):
-                                        text, lang = await loop.run_in_executor(None, self.transcribe_audio, audio_data)
-                                        accepted, cleaned = self.should_accept_utterance(text)
-                                        if accepted and cleaned and self._on_transcript:
-                                            await self._on_transcript(cleaned, lang)
-                            else:
-                                pre_roll.append(frame)
-                                noise_floor = 0.95 * noise_floor + 0.05 * min(rms, 0.025)
+                                if sc.input_transcription and sc.input_transcription.text:
+                                    self.record_diagnostic("STT", sc.input_transcription.text)
+                                if sc.output_transcription and sc.output_transcription.text:
+                                    self.record_diagnostic("AI", sc.output_transcription.text)
+                                if sc.model_turn:
+                                    self._barge_in_event.clear()
+                                    for p in sc.model_turn.parts:
+                                        if p.inline_data and p.inline_data.data:
+                                            self._enqueue_pcm_bytes(p.inline_data.data)
+                                if sc.turn_complete:
+                                    self._emit_state_threadsafe({"type": "orb_state", "state": "listening", "status_text": "Listening..."})
+
+                    await asyncio.gather(send_mic_task(), receive_live_task())
             except asyncio.CancelledError:
                 return
             except Exception as exc:
-                self._reconnect_attempts += 1
                 self._last_mic_error = str(exc)
-                self.record_diagnostic("MIC_ERROR", str(exc))
-                logger.warning("Microphone disconnected/error (attempt %d): %s", self._reconnect_attempts, exc)
-                if self._reconnect_attempts >= 5:
-                    self.listening = False
-                    self._emit_state_threadsafe({"type": "voice_state", "listening": False, "error": self._last_mic_error})
-                    return
-                await asyncio.sleep(min(2.0 * self._reconnect_attempts, 8.0))
+                self.record_diagnostic("GEMINI_LIVE_ERR", str(exc))
+                logger.warning("Gemini Live session error, reconnecting: %s", exc)
+                await asyncio.sleep(2.0)
+            finally:
+                self._live_session = None
 
     def get_status(self) -> dict[str, Any]:
         return {
@@ -578,11 +489,11 @@ class AivoVoice:
             "wake_word_enabled": self.wake_word_enabled,
             "push_to_talk_active": self.push_to_talk_active,
             "language_hint": self.language_hint or "auto",
-            "voice_name": self._active_voice_name,
+            "voice_name": f"Gemini Live ({GEMINI_INDIAN_MALE_VOICE})",
             "mic_level": self.mic_level,
             "tts_level": self.tts_level,
-            "whisper_loaded": self._whisper_model is not None,
             "gemini_live_available": bool(get_api_key("gemini")),
+            "gemini_live_connected": self._live_session is not None,
             "livekit": livekit_bridge.get_status(),
             "last_barge_in_ms": self._last_barge_in_ms,
             "last_tts_latency_ms": self._last_tts_latency_ms,

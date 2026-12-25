@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from backend.config import settings
 from backend.core.aivo_core.orchestrator import aivo_core
+from backend.core.aivo_core.tools import TOOL_DEFINITIONS, execute_tool
 from backend.core.model_router.router import model_router
 from backend.database.db import db
 from backend.engines.aivo_operator.operator import aivo_operator
@@ -32,6 +33,7 @@ async def lifespan(_: FastAPI):
 
     await db.connect()
     aivo_voice.set_state_callback(aivo_core.emit, asyncio.get_running_loop())
+    aivo_voice.configure_tools(TOOL_DEFINITIONS, execute_tool)
     yield
     await aivo_voice.stop_listening()
     await browser_engine.close()
