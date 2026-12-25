@@ -6,6 +6,7 @@ export type OrbState =
   | 'thinking'
   | 'speaking'
   | 'executing'
+  | 'interrupted'
   | 'error'
   | 'muted'
 
@@ -37,14 +38,14 @@ export const AivoOrb: React.FC<AivoOrbProps> = ({ state, micLevel, ttsLevel, onC
 
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
     const dpr = Math.min(window.devicePixelRatio || 1, 2)
-    const size = 280
+    const size = 340
     canvas.width = size * dpr
     canvas.height = size * dpr
     ctx.scale(dpr, dpr)
 
-    const particles: Particle[] = Array.from({ length: 28 }, (_, i) => ({
-      angle: (Math.PI * 2 * i) / 28,
-      radius: 74 + (i % 4) * 9,
+    const particles: Particle[] = Array.from({ length: 32 }, (_, i) => ({
+      angle: (Math.PI * 2 * i) / 32,
+      radius: 92 + (i % 4) * 10,
       speed: (0.008 + (i % 5) * 0.003) * (i % 2 === 0 ? 1 : -1),
       size: 1.4 + (i % 3) * 0.7,
       alpha: 0.35 + (i % 4) * 0.15,
@@ -76,6 +77,9 @@ export const AivoOrb: React.FC<AivoOrbProps> = ({ state, micLevel, ttsLevel, onC
       if (st === 'error') {
         primary = '245, 158, 11'
         secondary = '244, 63, 94'
+      } else if (st === 'interrupted') {
+        primary = '251, 191, 36'
+        secondary = '56, 189, 248'
       } else if (st === 'muted') {
         primary = '113, 113, 122'
         secondary = '63, 63, 70'
@@ -84,9 +88,9 @@ export const AivoOrb: React.FC<AivoOrbProps> = ({ state, micLevel, ttsLevel, onC
         secondary = '0, 214, 160'
       }
 
-      const breath = st === 'muted' ? 0 : Math.sin(t * 1.6) * 4
-      const reactiveBoost = smoothAmp * 26
-      const baseRadius = 64 + breath + reactiveBoost
+      const breath = st === 'muted' ? 0 : Math.sin(t * 1.6) * 4.5
+      const reactiveBoost = smoothAmp * 30
+      const baseRadius = 78 + breath + reactiveBoost
 
       // Outer ambient halo
       const halo = ctx.createRadialGradient(cx, cy, baseRadius * 0.3, cx, cy, baseRadius * 1.85)
@@ -170,7 +174,7 @@ export const AivoOrb: React.FC<AivoOrbProps> = ({ state, micLevel, ttsLevel, onC
     >
       <canvas
         ref={canvasRef}
-        style={{ width: 280, height: 280 }}
+        style={{ width: 340, height: 340 }}
         className="transition-transform duration-300 group-hover:scale-[1.03]"
       />
     </button>

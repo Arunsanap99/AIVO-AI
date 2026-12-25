@@ -280,6 +280,11 @@ async def voice_test_tts() -> dict[str, Any]:
     return aivo_voice.test_voice()
 
 
+@app.post("/api/voice/test-speaker")
+async def voice_test_speaker() -> dict[str, Any]:
+    return aivo_voice.test_speaker()
+
+
 @app.post("/api/voice/test-mic")
 async def voice_test_mic() -> dict[str, Any]:
     return aivo_voice.test_microphone()

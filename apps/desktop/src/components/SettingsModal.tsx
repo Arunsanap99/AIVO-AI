@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { X, Volume2, Mic, KeyRound, Activity, History, Trash2, CheckCircle2, XCircle } from 'lucide-react'
+import { X, Volume2, Mic, KeyRound, Activity, History, Trash2, CheckCircle2, XCircle, Send, Speaker } from 'lucide-react'
 
 const API_BASE = 'http://127.0.0.1:8765'
 
@@ -15,6 +15,7 @@ interface SettingsModalProps {
     gpu?: { name: string; vram_used_mb: number; vram_total_mb: number } | null
   } | null
   tasks: Array<{ id: string; title: string; status: string; result_summary?: string; error?: string }>
+  messages: Array<{ id?: number; role: string; content: string }>
   wakeWordEnabled: boolean
   languageHint: string
   onRefresh: () => void
@@ -26,13 +27,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   providers,
   metrics,
   tasks,
+  messages,
   wakeWordEnabled,
   languageHint,
   onRefresh,
 }) => {
-  const [tab, setTab] = useState<'voice' | 'providers' | 'history' | 'diagnostics'>('voice')
+  const [tab, setTab] = useState<'voice' | 'command' | 'providers' | 'history' | 'diagnostics'>('voice')
   const [voiceTestMsg, setVoiceTestMsg] = useState<string>('')
+  const [speakerTestMsg, setSpeakerTestMsg] = useState<string>('')
   const [micTestMsg, setMicTestMsg] = useState<string>('')
+  const [textCmd, setTextCmd] = useState('')
+  const [textReply, setTextReply] = useState('')
   const [providerKey, setProviderKey] = useState('')
   const [selectedProvider, setSelectedProvider] = useState('gemini')
   const [providerTestResult, setProviderTestResult] = useState<Record<string, string>>({})
@@ -47,6 +52,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setVoiceTestMsg(data.status === 'ok' ? `Played via ${data.voice}` : `Error: ${data.error}`)
   }
 
+  const runTestSpeaker = async () => {
+    setSpeakerTestMsg('Playing chime...')
+    const res = await fetch(`${API_BASE}/api/voice/test-speaker`, { method: 'POST' })
+    const data = await res.json()
+    setSpeakerTestMsg(data.status === 'ok' ? `Speaker OK (${data.output_device})` : `Error: ${data.error}`)
+  }
+
   const runTestMic = async () => {
     setMicTestMsg('Sampling 0.4s...')
     const res = await fetch(`${API_BASE}/api/voice/test-mic`, { method: 'POST' })
@@ -56,6 +68,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         ? `Mic OK (RMS: ${data.rms}, Devices: ${(data.input_devices || []).length})`
         : `Error: ${data.error}`
     )
+  }
+
+  const sendOptionalText = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!textCmd.trim()) return
+    const cmd = textCmd.trim()
+    setTextCmd('')
+    setTextReply('Thinking...')
+    const res = await fetch(`${API_BASE}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ instruction: cmd }),
+    })
+    const data = await res.json()
+    setTextReply(data.reply || 'Done.')
+    onRefresh()
   }
 
   const toggleWakeWord = async () => {
@@ -107,9 +135,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
-        <div className="flex gap-1 px-6 pt-3 border-b border-white/10 text-xs">
+        <div className="flex gap-1 px-6 pt-3 border-b border-white/10 text-xs overflow-x-auto">
           {[
             { id: 'voice', label: 'Voice & Audio', icon: Volume2 },
+            { id: 'command', label: 'Text Input', icon: Send },
             { id: 'providers', label: 'AI Providers', icon: KeyRound },
             { id: 'history', label: 'Task History', icon: History },
             { id: 'diagnostics', label: 'Diagnostics', icon: Activity },
@@ -136,8 +165,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="p-6 max-h-[65vh] overflow-y-auto space-y-5 text-sm">
           {tab === 'voice' && (
             <div className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="p-4 rounded-xl bg-white/5 border border-white/10 space-y-2">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="p-3.5 rounded-xl bg-white/5 border border-white/10 space-y-2">
                   <button
                     onClick={runTestVoice}
                     className="w-full py-2 rounded-lg bg-[#00D6A0] text-[#080B10] font-medium text-xs flex items-center justify-center gap-1.5 cursor-pointer hover:opacity-90"
@@ -145,10 +174,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <Volume2 className="w-4 h-4" />
                     Test Voice
                   </button>
-                  {voiceTestMsg && <p className="text-xs text-zinc-400">{voiceTestMsg}</p>}
+                  {voiceTestMsg && <p className="text-[11px] text-zinc-400">{voiceTestMsg}</p>}
                 </div>
 
-                <div className="p-4 rounded-xl bg-white/5 border border-white/10 space-y-2">
+                <div className="p-3.5 rounded-xl bg-white/5 border border-white/10 space-y-2">
+                  <button
+                    onClick={runTestSpeaker}
+                    className="w-full py-2 rounded-lg bg-white/15 text-zinc-100 font-medium text-xs flex items-center justify-center gap-1.5 cursor-pointer hover:bg-white/20"
+                  >
+                    <Speaker className="w-4 h-4" />
+                    Test Speaker
+                  </button>
+                  {speakerTestMsg && <p className="text-[11px] text-zinc-400">{speakerTestMsg}</p>}
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-white/5 border border-white/10 space-y-2">
                   <button
                     onClick={runTestMic}
                     className="w-full py-2 rounded-lg bg-[#38BDF8] text-[#080B10] font-medium text-xs flex items-center justify-center gap-1.5 cursor-pointer hover:opacity-90"
@@ -156,7 +196,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <Mic className="w-4 h-4" />
                     Test Microphone
                   </button>
-                  {micTestMsg && <p className="text-xs text-zinc-400">{micTestMsg}</p>}
+                  {micTestMsg && <p className="text-[11px] text-zinc-400">{micTestMsg}</p>}
                 </div>
               </div>
 
@@ -190,6 +230,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <option value="hi">Hindi / Hinglish</option>
                   <option value="mr">Marathi</option>
                 </select>
+              </div>
+            </div>
+          )}
+
+          {tab === 'command' && (
+            <div className="space-y-4">
+              <form onSubmit={sendOptionalText} className="flex gap-2">
+                <input
+                  type="text"
+                  value={textCmd}
+                  onChange={(e) => setTextCmd(e.target.value)}
+                  placeholder="Optional text command or question..."
+                  className="flex-1 bg-[#080B10] border border-white/15 rounded-xl px-3 py-2 text-xs outline-none"
+                />
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-xl bg-[#00D6A0] text-[#080B10] font-medium text-xs cursor-pointer"
+                >
+                  Send
+                </button>
+              </form>
+              {textReply && (
+                <div className="p-3 rounded-xl bg-[#00D6A0]/10 border border-[#00D6A0]/25 text-xs text-zinc-100">
+                  {textReply}
+                </div>
+              )}
+              <div className="space-y-2 max-h-56 overflow-y-auto">
+                {messages.map((m, i) => (
+                  <div key={m.id ?? i} className="p-2.5 rounded-xl bg-white/5 border border-white/10 text-xs">
+                    <span className="uppercase text-[10px] text-zinc-400 mr-2">{m.role}:</span>
+                    <span>{m.content}</span>
+                  </div>
+                ))}
               </div>
             </div>
           )}

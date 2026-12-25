@@ -127,7 +127,7 @@ class AivoCore:
             reply = "Hey! What can I help you with?"
             await self._save_conversation("assistant", reply, language)
             if speak_reply and self.voice_feedback_enabled:
-                aivo_voice.speak(reply)
+                aivo_voice.speak(reply, language=language)
             await self._emit_orb_state("idle", "Ready to help")
             return {"kind": "conversation", "reply": reply}
 
@@ -143,7 +143,7 @@ class AivoCore:
             reply = "Okay, cancelled."
             await self._save_conversation("assistant", reply, language)
             if speak_reply and self.voice_feedback_enabled:
-                aivo_voice.speak(reply)
+                aivo_voice.speak(reply, language=language)
             await self._emit_orb_state("idle", "Ready to help")
             return {"kind": "control", "action": "tasks_cancelled", "reply": reply}
 
@@ -155,7 +155,7 @@ class AivoCore:
             reply = "Resuming now." if resumed else "Nothing is paused right now."
             await self._save_conversation("assistant", reply, language)
             if speak_reply and self.voice_feedback_enabled:
-                aivo_voice.speak(reply)
+                aivo_voice.speak(reply, language=language)
             return {"kind": "control", "action": "resumed", "reply": reply}
 
         await self._save_conversation("user", cleaned, language)
@@ -171,7 +171,7 @@ class AivoCore:
                 reply = resp.text.strip()
                 await self._save_conversation("assistant", reply, language)
                 if speak_reply and self.voice_feedback_enabled:
-                    aivo_voice.speak(reply[:280])
+                    aivo_voice.speak(reply[:280], language=language)
                 await self._emit_orb_state("idle", "Ready to help")
                 return {"kind": "conversation", "reply": reply, "provider": resp.provider}
             except Exception as exc:

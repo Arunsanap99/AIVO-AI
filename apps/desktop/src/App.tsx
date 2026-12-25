@@ -1,16 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
-import {
-  Mic,
-  MicOff,
-  Send,
-  Settings,
-  ShieldAlert,
-  Pause,
-  Play,
-  Square,
-  Radio,
-  Sparkles,
-} from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Mic, MicOff, Settings, ShieldAlert, Sparkles } from 'lucide-react'
 import { AivoOrb, OrbState } from './components/AivoOrb'
 import { SettingsModal } from './components/SettingsModal'
 
@@ -25,12 +14,6 @@ interface TaskItem {
   error?: string
 }
 
-interface ConversationMsg {
-  id?: number
-  role: 'user' | 'assistant'
-  content: string
-}
-
 export default function App() {
   const [online, setOnline] = useState(false)
   const [orbState, setOrbState] = useState<OrbState>('idle')
@@ -38,10 +21,8 @@ export default function App() {
   const [micLevel, setMicLevel] = useState(0)
   const [ttsLevel, setTtsLevel] = useState(0)
   const [listening, setListening] = useState(false)
-  const [pttActive, setPttActive] = useState(false)
 
-  const [input, setInput] = useState('')
-  const [messages, setMessages] = useState<ConversationMsg[]>([])
+  const [messages, setMessages] = useState<Array<{ id?: number; role: string; content: string }>>([])
   const [tasks, setTasks] = useState<TaskItem[]>([])
   const [providers, setProviders] = useState<any[]>([])
   const [metrics, setMetrics] = useState<any>(null)
@@ -63,10 +44,7 @@ export default function App() {
       ])
       setOnline(hRes.ok)
       if (tRes.ok) setTasks(await tRes.json())
-      if (cRes.ok) {
-        const convs = await cRes.json()
-        setMessages(convs.slice(0, 6).reverse())
-      }
+      if (cRes.ok) setMessages(await cRes.json())
       if (vRes.ok) {
         const v = await vRes.json()
         setListening(Boolean(v.listening))
@@ -109,6 +87,9 @@ export default function App() {
             if (data.error) {
               setOrbState('error')
               setStatusText('Microphone unavailable')
+            } else if (data.interrupted) {
+              setOrbState('interrupted')
+              setStatusText('Interrupted — listening...')
             } else if (data.speaking) {
               setOrbState('speaking')
               setStatusText('Speaking...')
@@ -126,7 +107,7 @@ export default function App() {
             fetchSnapshot()
           }
         } catch {
-          // ignore malformed frames
+          // ignore
         }
       }
       ws.onclose = () => {
@@ -136,7 +117,7 @@ export default function App() {
     }
 
     connectWs()
-    const slowPoll = window.setInterval(fetchSnapshot, 12000)
+    const slowPoll = window.setInterval(fetchSnapshot, 15000)
     return () => {
       window.clearInterval(slowPoll)
       if (reconnectTimer) window.clearTimeout(reconnectTimer)
@@ -155,39 +136,8 @@ export default function App() {
       const next = !listening
       setListening(next)
       setOrbState(next ? 'listening' : 'muted')
-      setStatusText(next ? 'Listening...' : 'Ready to help')
+      setStatusText(next ? 'Listening...' : 'Muted')
     }
-  }
-
-  const startPtt = async () => {
-    setPttActive(true)
-    setOrbState('listening')
-    setStatusText('Listening (Push-to-Talk)...')
-    await fetch(`${API_BASE}/api/voice/ptt/start`, { method: 'POST' })
-  }
-
-  const stopPtt = async () => {
-    if (!pttActive) return
-    setPttActive(false)
-    setOrbState('thinking')
-    setStatusText('Understanding...')
-    await fetch(`${API_BASE}/api/voice/ptt/stop`, { method: 'POST' })
-    fetchSnapshot()
-  }
-
-  const handleSend = async (e: React.FormEvent) => {
-    e.preventDefault()
-    const text = input.trim()
-    if (!text) return
-    setInput('')
-    setOrbState('thinking')
-    setStatusText('Understanding...')
-    await fetch(`${API_BASE}/api/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ instruction: text }),
-    })
-    fetchSnapshot()
   }
 
   const handleEmergencyStop = async () => {
@@ -198,38 +148,29 @@ export default function App() {
     fetchSnapshot()
   }
 
-  const activeTask = tasks.find((t) =>
-    ['queued', 'planning', 'running', 'paused', 'awaiting_confirmation'].includes(t.status)
-  )
+  const pendingConfirm = tasks.find((t) => t.status === 'awaiting_confirmation')
 
   return (
-    <div className="min-h-screen bg-[#080B10] text-zinc-100 flex flex-col relative overflow-hidden">
-      <div className="pointer-events-none fixed inset-0 bg-[radial-gradient(circle_at_50%_38%,rgba(0,214,160,0.08),rgba(56,189,248,0.04)_35%,transparent_70%)]" />
+    <div className="h-screen w-screen overflow-hidden bg-[#080B10] text-zinc-100 flex flex-col relative select-none">
+      <div className="pointer-events-none fixed inset-0 bg-[radial-gradient(circle_at_50%_48%,rgba(0,214,160,0.09),rgba(56,189,248,0.04)_38%,transparent_72%)]" />
 
-      <header className="relative z-10 px-6 py-4 flex items-center justify-between">
+      {/* Minimal Header: Logo, Status, Emergency Stop, Settings */}
+      <header className="relative z-10 px-6 py-5 flex items-center justify-between">
         <div className="flex items-center gap-3">
           <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-[#00D6A0] to-[#38BDF8] flex items-center justify-center shadow-lg shadow-[#00D6A0]/20">
             <Sparkles className="w-4 h-4 text-[#080B10]" />
           </div>
-          <div>
-            <span className="text-sm font-semibold tracking-wide">AIVO AI</span>
-            <span className="block text-[11px] text-zinc-400">Think. Speak. Done.</span>
-          </div>
+          <span className="text-sm font-semibold tracking-wider">AIVO AI</span>
           <span
-            className={`ml-2 text-[11px] px-2.5 py-0.5 rounded-full border ${
-              online
-                ? 'bg-[#00D6A0]/10 border-[#00D6A0]/30 text-[#00D6A0]'
-                : 'bg-rose-500/10 border-rose-500/30 text-rose-400'
-            }`}
-          >
-            {online ? 'Online' : 'Offline'}
-          </span>
+            className={`w-2 h-2 rounded-full ${online ? 'bg-[#00D6A0] shadow-sm shadow-[#00D6A0]' : 'bg-rose-500'}`}
+            title={online ? 'Core Online' : 'Core Offline'}
+          />
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2.5">
           <button
             onClick={handleEmergencyStop}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-600/90 hover:bg-rose-500 text-white text-xs font-medium transition cursor-pointer"
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-600/85 hover:bg-rose-500 text-white text-xs font-medium transition cursor-pointer"
           >
             <ShieldAlert className="w-3.5 h-3.5" />
             Emergency Stop
@@ -237,161 +178,69 @@ export default function App() {
           <button
             onClick={() => setSettingsOpen(true)}
             className="p-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 transition cursor-pointer"
-            title="Settings & Diagnostics"
+            title="Settings & Panels"
           >
             <Settings className="w-4 h-4 text-zinc-300" />
           </button>
         </div>
       </header>
 
-      <main className="relative z-10 flex-1 flex flex-col items-center justify-center px-6 pb-4 max-w-3xl w-full mx-auto">
+      {/* Pure Orb-Only Centerpiece */}
+      <main className="relative z-10 flex-1 flex flex-col items-center justify-center">
         <AivoOrb
           state={orbState}
           micLevel={micLevel}
           ttsLevel={ttsLevel}
           onClick={toggleListening}
         />
+        <p className="mt-3 text-xs tracking-widest uppercase text-zinc-400">{statusText}</p>
 
-        <p className="mt-2 text-sm font-medium tracking-wide text-zinc-200">{statusText}</p>
-
-        {activeTask && (
-          <div className="mt-4 w-full max-w-lg rounded-2xl bg-white/5 border border-white/10 backdrop-blur-xl p-3.5 flex flex-col gap-2">
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="font-medium truncate text-zinc-200">{activeTask.title}</span>
-              <span className="px-2 py-0.5 rounded-full bg-[#38BDF8]/15 text-[#38BDF8] uppercase text-[10px]">
-                {activeTask.status.replace('_', ' ')}
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              {activeTask.status === 'awaiting_confirmation' ? (
-                <>
-                  <button
-                    onClick={() =>
-                      fetch(`${API_BASE}/api/tasks/${activeTask.id}/confirm`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ approved: true }),
-                      }).then(fetchSnapshot)
-                    }
-                    className="px-3 py-1 rounded-lg bg-[#00D6A0] text-[#080B10] text-xs font-medium cursor-pointer"
-                  >
-                    Approve
-                  </button>
-                  <button
-                    onClick={() =>
-                      fetch(`${API_BASE}/api/tasks/${activeTask.id}/confirm`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ approved: false }),
-                      }).then(fetchSnapshot)
-                    }
-                    className="px-3 py-1 rounded-lg bg-rose-600 text-white text-xs font-medium cursor-pointer"
-                  >
-                    Deny
-                  </button>
-                </>
-              ) : (
-                <>
-                  {activeTask.status === 'paused' ? (
-                    <button
-                      onClick={() => fetch(`${API_BASE}/api/tasks/${activeTask.id}/resume`, { method: 'POST' }).then(fetchSnapshot)}
-                      className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 cursor-pointer"
-                      title="Resume"
-                    >
-                      <Play className="w-3.5 h-3.5 text-[#00D6A0]" />
-                    </button>
-                  ) : (
-                    <button
-                      onClick={() => fetch(`${API_BASE}/api/tasks/${activeTask.id}/pause`, { method: 'POST' }).then(fetchSnapshot)}
-                      className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 cursor-pointer"
-                      title="Pause"
-                    >
-                      <Pause className="w-3.5 h-3.5 text-zinc-300" />
-                    </button>
-                  )}
-                  <button
-                    onClick={() => fetch(`${API_BASE}/api/tasks/${activeTask.id}/cancel`, { method: 'POST' }).then(fetchSnapshot)}
-                    className="p-1.5 rounded-lg bg-white/10 hover:bg-rose-500/20 cursor-pointer"
-                    title="Cancel Task"
-                  >
-                    <Square className="w-3.5 h-3.5 text-rose-400" />
-                  </button>
-                </>
-              )}
-            </div>
+        {/* Minimal Security Confirmation Overlay (only when action requires approval) */}
+        {pendingConfirm && (
+          <div className="mt-5 px-4 py-2.5 rounded-2xl bg-white/5 border border-white/15 backdrop-blur-xl flex items-center gap-3 text-xs">
+            <span className="text-zinc-200 max-w-xs truncate">Approve: {pendingConfirm.title}</span>
+            <button
+              onClick={() =>
+                fetch(`${API_BASE}/api/tasks/${pendingConfirm.id}/confirm`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ approved: true }),
+                }).then(fetchSnapshot)
+              }
+              className="px-3 py-1 rounded-lg bg-[#00D6A0] text-[#080B10] font-medium cursor-pointer"
+            >
+              Approve
+            </button>
+            <button
+              onClick={() =>
+                fetch(`${API_BASE}/api/tasks/${pendingConfirm.id}/confirm`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ approved: false }),
+                }).then(fetchSnapshot)
+              }
+              className="px-3 py-1 rounded-lg bg-rose-600 text-white font-medium cursor-pointer"
+            >
+              Deny
+            </button>
           </div>
         )}
-
-        <div className="mt-6 w-full max-w-xl space-y-2.5 max-h-48 overflow-y-auto px-1">
-          {messages.map((m, idx) => (
-            <div
-              key={m.id ?? idx}
-              className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}
-            >
-              <div
-                className={`max-w-[85%] px-4 py-2.5 rounded-2xl text-xs leading-relaxed ${
-                  m.role === 'user'
-                    ? 'bg-white/10 text-zinc-100 border border-white/10'
-                    : 'bg-[#00D6A0]/10 text-zinc-100 border border-[#00D6A0]/25'
-                }`}
-              >
-                {m.content}
-              </div>
-            </div>
-          ))}
-        </div>
       </main>
 
-      <footer className="relative z-10 px-6 pb-6 pt-2 max-w-2xl w-full mx-auto">
-        <form
-          onSubmit={handleSend}
-          className="flex items-center gap-2 p-2 rounded-2xl bg-white/5 border border-white/10 backdrop-blur-xl shadow-xl"
+      {/* Minimal Footer: Single Microphone Control */}
+      <footer className="relative z-10 pb-8 flex justify-center">
+        <button
+          type="button"
+          onClick={toggleListening}
+          className={`p-4 rounded-full border transition-all cursor-pointer ${
+            listening
+              ? 'bg-[#00D6A0] text-[#080B10] border-[#00D6A0] shadow-lg shadow-[#00D6A0]/30'
+              : 'bg-white/5 text-zinc-300 border-white/10 hover:bg-white/10'
+          }`}
+          title={listening ? 'Mute Microphone' : 'Start Listening'}
         >
-          <button
-            type="button"
-            onClick={toggleListening}
-            className={`p-2.5 rounded-xl transition cursor-pointer ${
-              listening
-                ? 'bg-[#00D6A0] text-[#080B10]'
-                : 'bg-white/5 text-zinc-300 hover:bg-white/10'
-            }`}
-            title={listening ? 'Mute Microphone' : 'Start Continuous Listening'}
-          >
-            {listening ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
-          </button>
-
-          <button
-            type="button"
-            onMouseDown={startPtt}
-            onMouseUp={stopPtt}
-            onMouseLeave={stopPtt}
-            className={`px-3 py-2 rounded-xl text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
-              pttActive
-                ? 'bg-[#38BDF8] text-[#080B10]'
-                : 'bg-white/5 text-zinc-400 hover:bg-white/10 hover:text-zinc-200'
-            }`}
-            title="Hold to Talk"
-          >
-            <Radio className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Hold</span>
-          </button>
-
-          <input
-            type="text"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder="Ask Aivo anything or give a command..."
-            className="flex-1 bg-transparent px-2 py-1.5 text-sm outline-none placeholder:text-zinc-500"
-          />
-
-          <button
-            type="submit"
-            className="p-2.5 rounded-xl bg-[#00D6A0] hover:opacity-90 text-[#080B10] transition cursor-pointer"
-            title="Send"
-          >
-            <Send className="w-4 h-4" />
-          </button>
-        </form>
+          {listening ? <Mic className="w-5 h-5" /> : <MicOff className="w-5 h-5" />}
+        </button>
       </footer>
 
       <SettingsModal
@@ -400,6 +249,7 @@ export default function App() {
         providers={providers}
         metrics={metrics}
         tasks={tasks}
+        messages={messages}
         wakeWordEnabled={wakeWordEnabled}
         languageHint={languageHint}
         onRefresh={fetchSnapshot}

@@ -60,6 +60,10 @@ def test_voice_diagnostic_endpoints_and_chat() -> None:
         assert res_tv.status_code == 200
         assert res_tv.json()["status"] == "ok"
 
+        res_ts = client.post("/api/voice/test-speaker")
+        assert res_ts.status_code == 200
+        assert res_ts.json()["status"] == "ok"
+
         res_tm = client.post("/api/voice/test-mic")
         assert res_tm.status_code == 200
         assert res_tm.json()["status"] == "ok"
