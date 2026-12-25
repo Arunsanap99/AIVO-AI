@@ -1,0 +1,199 @@
+"""Tool Registry & Dispatcher for Aivo Core."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from backend.engines.aivo_operator.operator import aivo_operator
+from backend.engines.aivo_vision.vision import aivo_vision
+from backend.engines.system_control import native as sys_native
+
+# Tools that mutate foreground window / keyboard / mouse and must hold _foreground_lock
+FOREGROUND_TOOLS = {
+    "open_application",
+    "close_application",
+    "click_control",
+    "type_text",
+    "select_menu",
+    "fallback_click",
+    "fallback_hotkey",
+}
+
+TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "open_application",
+        "description": "Launch a Windows application (e.g., chrome, notepad, calc, vscode, explorer, terminal).",
+        "parameters": {
+            "type": "object",
+            "properties": {"app_name": {"type": "string", "description": "Application name or executable"}},
+            "required": ["app_name"],
+        },
+    },
+    {
+        "name": "close_application",
+        "description": "Gracefully close a running Windows application by process name (e.g., notepad, chrome).",
+        "parameters": {
+            "type": "object",
+            "properties": {"process_name": {"type": "string", "description": "Process name to close"}},
+            "required": ["process_name"],
+        },
+    },
+    {
+        "name": "discover_windows",
+        "description": "List all currently visible top-level Windows applications and their titles.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "inspect_controls",
+        "description": "Inspect Windows UI Automation controls (buttons, edits, menus) inside a window.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "title_re": {"type": "string", "description": "Window title substring or regex"},
+                "max_depth": {"type": "integer", "description": "Tree depth (default 3)"},
+            },
+            "required": ["title_re"],
+        },
+    },
+    {
+        "name": "click_control",
+        "description": "Click or invoke a semantic UIA control inside a window by name.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "title_re": {"type": "string", "description": "Window title substring"},
+                "control_name": {"type": "string", "description": "Control name"},
+                "control_type": {"type": "string", "description": "Optional UIA control type (Button, MenuItem, etc.)"},
+            },
+            "required": ["title_re", "control_name"],
+        },
+    },
+    {
+        "name": "type_text",
+        "description": "Focus a window (and optional control) and type or paste text, optionally pressing Enter.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "title_re": {"type": "string", "description": "Window title substring"},
+                "text": {"type": "string", "description": "Text to type"},
+                "control_name": {"type": "string", "description": "Optional control name to focus first"},
+                "press_enter": {"type": "boolean", "description": "Press Enter after typing"},
+            },
+            "required": ["title_re", "text"],
+        },
+    },
+    {
+        "name": "select_menu",
+        "description": "Select a menu item in a Windows application (e.g., 'File->Save As').",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "title_re": {"type": "string", "description": "Window title substring"},
+                "menu_path": {"type": "string", "description": "Menu path like 'File->New'"},
+            },
+            "required": ["title_re", "menu_path"],
+        },
+    },
+    {
+        "name": "search_files",
+        "description": "Search for files on disk matching a filename substring.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "root_dir": {"type": "string", "description": "Directory to search (e.g., D:\\AVIO AI or C:\\Users\\HP)"},
+                "query": {"type": "string", "description": "Filename substring to match"},
+                "limit": {"type": "integer", "description": "Max results (default 15)"},
+            },
+            "required": ["root_dir", "query"],
+        },
+    },
+    {
+        "name": "move_file",
+        "description": "Move a file from src to dst.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "src": {"type": "string"},
+                "dst": {"type": "string"},
+            },
+            "required": ["src", "dst"],
+        },
+    },
+    {
+        "name": "safe_delete_file",
+        "description": "Safely move a file to the Windows Recycle Bin (requires confirmation).",
+        "parameters": {
+            "type": "object",
+            "properties": {"file_path": {"type": "string"}},
+            "required": ["file_path"],
+        },
+    },
+    {
+        "name": "system_metrics",
+        "description": "Get live CPU, RAM, Disk, and NVIDIA GPU VRAM metrics.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "observe_screen",
+        "description": "Capture the active window locally and extract text via Tesseract OCR (zero cloud tokens).",
+        "parameters": {
+            "type": "object",
+            "properties": {"active_window_only": {"type": "boolean"}},
+        },
+    },
+    {
+        "name": "analyze_screen",
+        "description": "Capture the screen and ask Gemini Vision a visual question (blocked on sensitive windows).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string"},
+                "active_window_only": {"type": "boolean"},
+            },
+            "required": ["question"],
+        },
+    },
+]
+
+
+async def execute_tool(name: str, args: dict[str, Any]) -> Any:
+    """Execute a registered Aivo tool by name."""
+    if name == "open_application":
+        res = aivo_operator.open_app(args["app_name"])
+        await asyncio.sleep(0.8)  # Allow window to appear before subsequent UIA calls
+        return res
+    if name == "close_application":
+        return aivo_operator.close_app(args["process_name"])
+    if name == "discover_windows":
+        return await aivo_operator.discover_windows()
+    if name == "inspect_controls":
+        return await aivo_operator.inspect_controls(args["title_re"], max_depth=int(args.get("max_depth", 3)))
+    if name == "click_control":
+        return await aivo_operator.click_control(
+            args["title_re"], args["control_name"], control_type=args.get("control_type")
+        )
+    if name == "type_text":
+        return await aivo_operator.type_text(
+            args["title_re"],
+            args["text"],
+            control_name=args.get("control_name"),
+            press_enter=bool(args.get("press_enter", False)),
+        )
+    if name == "select_menu":
+        return await aivo_operator.select_menu(args["title_re"], args["menu_path"])
+    if name == "search_files":
+        return sys_native.search_files(args["root_dir"], args["query"], limit=int(args.get("limit", 15)))
+    if name == "move_file":
+        return sys_native.move_file(args["src"], args["dst"])
+    if name == "safe_delete_file":
+        return sys_native.safe_delete_to_recycle_bin(args["file_path"])
+    if name == "system_metrics":
+        return sys_native.get_system_metrics()
+    if name == "observe_screen":
+        return await aivo_vision.observe_and_ocr(active_window_only=bool(args.get("active_window_only", True)))
+    if name == "analyze_screen":
+        return await aivo_vision.analyze_with_vlm(
+            args["question"], active_window_only=bool(args.get("active_window_only", True))
+        )
+    return {"status": "error", "error": f"Unknown tool: {name}"}

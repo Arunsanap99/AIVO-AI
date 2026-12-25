@@ -129,6 +129,22 @@ export default function App() {
     refreshData()
   }
 
+  const toggleListening = async () => {
+    const endpoint = listening ? '/api/voice/listen/stop' : '/api/voice/listen/start'
+    const res = await fetch(`${API_BASE}${endpoint}`, { method: 'POST' })
+    if (res.ok) setListening(!listening)
+    refreshData()
+  }
+
+  const handleConfirmTask = async (taskId: string, approved: boolean) => {
+    await fetch(`${API_BASE}/api/tasks/${taskId}/confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ approved }),
+    })
+    refreshData()
+  }
+
   const bg = dark ? 'bg-zinc-950 text-zinc-100' : 'bg-zinc-50 text-zinc-900'
   const card = dark ? 'bg-zinc-900/80 border-zinc-800' : 'bg-white border-zinc-200'
 
@@ -183,7 +199,7 @@ export default function App() {
         <section className="lg:col-span-2 flex flex-col gap-5">
           <div className={`rounded-2xl border ${card} p-6 flex flex-col items-center text-center gap-4`}>
             <button
-              onClick={() => setListening(!listening)}
+              onClick={toggleListening}
               className={`w-20 h-20 rounded-full flex items-center justify-center transition-all cursor-pointer ${
                 listening
                   ? 'bg-emerald-500 text-zinc-950 shadow-lg shadow-emerald-500/30 scale-105'
@@ -258,6 +274,22 @@ export default function App() {
                     <p className={`text-xs mt-1.5 ${t.error ? 'text-rose-400' : 'text-zinc-400'}`}>
                       {t.error || t.result_summary}
                     </p>
+                  )}
+                  {t.status === 'awaiting_confirmation' && (
+                    <div className="flex items-center gap-2 mt-2.5">
+                      <button
+                        onClick={() => handleConfirmTask(t.id, true)}
+                        className="px-3 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-medium cursor-pointer"
+                      >
+                        Approve Action
+                      </button>
+                      <button
+                        onClick={() => handleConfirmTask(t.id, false)}
+                        className="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium cursor-pointer"
+                      >
+                        Deny
+                      </button>
+                    </div>
                   )}
                 </div>
               ))}

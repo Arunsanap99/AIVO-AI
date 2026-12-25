@@ -35,6 +35,23 @@ class ModelResponse:
     raw: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass
+class ToolCallRequest:
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass
+class ToolTurnResponse:
+    text: str
+    tool_calls: list[ToolCallRequest]
+    provider: str
+    model: str
+    latency_ms: float
+    raw_content: Any = None
+
+
 class ModelRouter:
     """Routes AI requests across Gemini, Groq, OpenRouter (:free), and local Ollama."""
 
@@ -43,7 +60,7 @@ class ModelRouter:
             "gemini": ProviderStatus(
                 name="gemini",
                 configured=bool(get_api_key("gemini")),
-                default_model="gemini-2.5-flash",
+                default_model="gemini-3.5-flash-lite",
             ),
             "groq": ProviderStatus(
                 name="groq",
@@ -147,6 +164,297 @@ class ModelRouter:
                     self.providers[provider].healthy = False
 
         raise RuntimeError("All AI providers failed or are unconfigured: " + " | ".join(errors))
+
+    async def generate_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        system_instruction: str = "",
+        preferred_provider: Optional[str] = None,
+    ) -> ToolTurnResponse:
+        """Execute one structured tool-calling turn with automatic provider fallback."""
+        chain = self.available_chain(preferred_provider)
+        errors: list[str] = []
+
+        for provider in chain:
+            start = time.perf_counter()
+            raw_content: Any = None
+            try:
+                if provider == "gemini":
+                    text, tool_calls, raw_content = await self._call_gemini_tools(messages, tools, system_instruction)
+                elif provider == "groq":
+                    text, tool_calls = await self._call_openai_compat_tools(
+                        url="https://api.groq.com/openai/v1/chat/completions",
+                        api_key=get_api_key("groq") or "",
+                        model=self.providers["groq"].default_model,
+                        messages=messages,
+                        tools=tools,
+                        system_instruction=system_instruction,
+                    )
+                elif provider == "openrouter":
+                    text, tool_calls = await self._call_openai_compat_tools(
+                        url="https://openrouter.ai/api/v1/chat/completions",
+                        api_key=get_api_key("openrouter") or "",
+                        model=self.providers["openrouter"].default_model,
+                        messages=messages,
+                        tools=tools,
+                        system_instruction=system_instruction,
+                    )
+                else:
+                    text, tool_calls = await self._call_ollama_tools(messages, tools, system_instruction)
+
+                elapsed = (time.perf_counter() - start) * 1000.0
+                st = self.providers[provider]
+                st.requests_today += 1
+                st.healthy = True
+                st.last_error = None
+                return ToolTurnResponse(
+                    text=text,
+                    tool_calls=tool_calls,
+                    provider=provider,
+                    model=st.default_model,
+                    latency_ms=round(elapsed, 2),
+                    raw_content=raw_content,
+                )
+            except Exception as exc:
+                msg = str(exc)
+                errors.append(f"{provider}: {msg}")
+                if "429" in msg or "rate" in msg.lower() or "quota" in msg.lower():
+                    self.mark_rate_limited(provider, cooldown_seconds=60.0, error=msg)
+                else:
+                    self.providers[provider].last_error = msg
+                    self.providers[provider].healthy = False
+
+        raise RuntimeError("All AI providers failed for tool calling: " + " | ".join(errors))
+
+    async def analyze_image(
+        self,
+        image_bytes: bytes,
+        prompt: str,
+        mime_type: str = "image/png",
+    ) -> ModelResponse:
+        """Analyze an image using Gemini Vision."""
+        from google import genai
+        from google.genai import types
+
+        api_key = get_api_key("gemini")
+        if not api_key:
+            raise RuntimeError("Gemini API key is required for Vision VLM analysis.")
+        start = time.perf_counter()
+        client = genai.Client(api_key=api_key)
+        response = await client.aio.models.generate_content(
+            model=self.providers["gemini"].default_model,
+            contents=[
+                types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
+                prompt,
+            ],
+        )
+        elapsed = (time.perf_counter() - start) * 1000.0
+        st = self.providers["gemini"]
+        st.requests_today += 1
+        st.healthy = True
+        return ModelResponse(
+            text=response.text or "",
+            provider="gemini",
+            model=st.default_model,
+            latency_ms=round(elapsed, 2),
+        )
+
+    async def _call_gemini_tools(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        system_instruction: str,
+    ) -> tuple[str, list[ToolCallRequest], Any]:
+        from google import genai
+        from google.genai import types
+
+        api_key = get_api_key("gemini")
+        if not api_key:
+            raise RuntimeError("Gemini API key not configured")
+        client = genai.Client(api_key=api_key)
+
+        declarations = []
+        for t in tools:
+            declarations.append(
+                types.FunctionDeclaration(
+                    name=t["name"],
+                    description=t["description"],
+                    parameters_json_schema=t["parameters"],
+                )
+            )
+
+        contents: list[types.Content] = []
+        for msg in messages:
+            role = msg["role"]
+            if role == "user":
+                contents.append(types.Content(role="user", parts=[types.Part.from_text(text=msg["content"])]))
+            elif role == "assistant":
+                if msg.get("raw_content") is not None:
+                    contents.append(msg["raw_content"])
+                else:
+                    parts: list[types.Part] = []
+                    if msg.get("content"):
+                        parts.append(types.Part.from_text(text=msg["content"]))
+                    for tc in msg.get("tool_calls", []):
+                        parts.append(types.Part.from_function_call(name=tc["name"], args=tc["arguments"]))
+                    if parts:
+                        contents.append(types.Content(role="model", parts=parts))
+            elif role == "tool":
+                contents.append(
+                    types.Content(
+                        role="user",
+                        parts=[
+                            types.Part.from_function_response(
+                                name=msg["name"],
+                                response={"result": msg["content"]},
+                            )
+                        ],
+                    )
+                )
+
+        config = types.GenerateContentConfig(
+            system_instruction=system_instruction or None,
+            tools=[types.Tool(function_declarations=declarations)] if declarations else None,
+            temperature=0.2,
+        )
+        response = await client.aio.models.generate_content(
+            model=self.providers["gemini"].default_model,
+            contents=contents,
+            config=config,
+        )
+        text_parts: list[str] = []
+        calls: list[ToolCallRequest] = []
+        raw_content = response.candidates[0].content if response.candidates else None
+        if raw_content:
+            for idx, part in enumerate(raw_content.parts or []):
+                if getattr(part, "text", None):
+                    text_parts.append(part.text)
+                if getattr(part, "function_call", None):
+                    fc = part.function_call
+                    calls.append(
+                        ToolCallRequest(
+                            id=f"gem_{idx}_{fc.name}",
+                            name=fc.name,
+                            arguments=dict(fc.args or {}),
+                        )
+                    )
+        return "\n".join(text_parts).strip(), calls, raw_content
+
+    async def _call_openai_compat_tools(
+        self,
+        url: str,
+        api_key: str,
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        system_instruction: str,
+    ) -> tuple[str, list[ToolCallRequest]]:
+        import json as _json
+
+        if not api_key:
+            raise RuntimeError(f"API key missing for {url}")
+        oai_messages: list[dict[str, Any]] = []
+        if system_instruction:
+            oai_messages.append({"role": "system", "content": system_instruction})
+        for m in messages:
+            if m["role"] == "tool":
+                oai_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": m.get("tool_call_id", m["name"]),
+                        "content": _json.dumps(m["content"]),
+                    }
+                )
+            elif m["role"] == "assistant" and m.get("tool_calls"):
+                oai_messages.append(
+                    {
+                        "role": "assistant",
+                        "content": m.get("content") or "",
+                        "tool_calls": [
+                            {
+                                "id": tc["id"],
+                                "type": "function",
+                                "function": {"name": tc["name"], "arguments": _json.dumps(tc["arguments"])},
+                            }
+                            for tc in m["tool_calls"]
+                        ],
+                    }
+                )
+            else:
+                oai_messages.append({"role": m["role"], "content": m.get("content", "")})
+
+        oai_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t["description"],
+                    "parameters": t["parameters"],
+                },
+            }
+            for t in tools
+        ]
+
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(
+                url,
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json={"model": model, "messages": oai_messages, "tools": oai_tools, "temperature": 0.2},
+            )
+            if resp.status_code == 429:
+                raise RuntimeError(f"429 Rate limit from {url}")
+            resp.raise_for_status()
+            data = resp.json()
+            choice = data["choices"][0]["message"]
+            calls: list[ToolCallRequest] = []
+            for tc in choice.get("tool_calls") or []:
+                args_raw = tc["function"].get("arguments", "{}")
+                args = _json.loads(args_raw) if isinstance(args_raw, str) else dict(args_raw)
+                calls.append(ToolCallRequest(id=tc["id"], name=tc["function"]["name"], arguments=args))
+            return (choice.get("content") or "").strip(), calls
+
+    async def _call_ollama_tools(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        system_instruction: str,
+    ) -> tuple[str, list[ToolCallRequest]]:
+        oai_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t["description"],
+                    "parameters": t["parameters"],
+                },
+            }
+            for t in tools
+        ]
+        oai_messages = ([{"role": "system", "content": system_instruction}] if system_instruction else []) + messages
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(
+                f"{settings.ollama_base_url}/api/chat",
+                json={
+                    "model": self.providers["ollama"].default_model,
+                    "messages": oai_messages,
+                    "tools": oai_tools,
+                    "stream": False,
+                },
+            )
+            resp.raise_for_status()
+            msg = resp.json()["message"]
+            calls: list[ToolCallRequest] = []
+            for idx, tc in enumerate(msg.get("tool_calls") or []):
+                fn = tc["function"]
+                calls.append(
+                    ToolCallRequest(
+                        id=f"ollama_{idx}_{fn['name']}",
+                        name=fn["name"],
+                        arguments=dict(fn.get("arguments") or {}),
+                    )
+                )
+            return (msg.get("content") or "").strip(), calls
 
     async def _call_gemini(self, prompt: str, system_instruction: str) -> str:
         from google import genai
