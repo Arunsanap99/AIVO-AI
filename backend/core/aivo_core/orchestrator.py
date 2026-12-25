@@ -167,7 +167,7 @@ class AivoCore:
                     "You are Aivo, a friendly, concise Windows voice assistant. "
                     "Answer conversationally in 1-3 clear sentences in the user's language."
                 )
-                resp = await model_router.generate(cleaned, system_instruction=sys_prompt)
+                resp = await model_router.generate(cleaned, system_instruction=sys_prompt, prefer_fast=True)
                 reply = resp.text.strip()
                 aivo_voice.record_diagnostic("AI", f"{resp.provider} ({resp.model}): {reply}", resp.latency_ms)
                 await self._save_conversation("assistant", reply, language)

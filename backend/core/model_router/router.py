@@ -22,6 +22,7 @@ class ProviderStatus:
     healthy: bool = True
     cooldown_until: float = 0.0
     requests_today: int = 0
+    avg_latency_ms: float = 0.0
     last_error: Optional[str] = None
     default_model: str = ""
 
@@ -56,6 +57,7 @@ class ModelRouter:
     """Routes AI requests across Gemini, Groq, OpenRouter (:free), and local Ollama."""
 
     def __init__(self) -> None:
+        self._http_client: Optional[httpx.AsyncClient] = None
         self.providers: dict[str, ProviderStatus] = {
             "gemini": ProviderStatus(
                 name="gemini",
@@ -90,17 +92,38 @@ class ModelRouter:
         st.last_error = error or "Rate limited"
         logger.warning("Provider %s placed on %.0fs cooldown: %s", provider, cooldown_seconds, st.last_error)
 
-    def available_chain(self, preferred: Optional[str] = None) -> list[str]:
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(timeout=45.0)
+        return self._http_client
+
+    def _record_latency(self, provider: str, elapsed_ms: float) -> None:
+        st = self.providers[provider]
+        if st.avg_latency_ms <= 0:
+            st.avg_latency_ms = round(elapsed_ms, 2)
+        else:
+            st.avg_latency_ms = round(st.avg_latency_ms * 0.7 + elapsed_ms * 0.3, 2)
+
+    def available_chain(self, preferred: Optional[str] = None, prefer_fast: bool = False) -> list[str]:
         self.refresh_configuration()
         now = time.time()
         order = ["gemini", "groq", "openrouter", "ollama"]
-        if preferred and preferred in order:
-            order = [preferred] + [p for p in order if p != preferred]
-        return [
+        candidates = [
             p
             for p in order
             if self.providers[p].configured and self.providers[p].cooldown_until <= now
         ]
+        if prefer_fast:
+            # Sort configured providers with known latency fastest-first
+            candidates.sort(
+                key=lambda p: (
+                    0 if self.providers[p].avg_latency_ms > 0 else 1,
+                    self.providers[p].avg_latency_ms or 9999.0,
+                )
+            )
+        if preferred and preferred in candidates:
+            candidates = [preferred] + [p for p in candidates if p != preferred]
+        return candidates
 
     async def check_ollama_available(self) -> bool:
         try:
@@ -115,8 +138,9 @@ class ModelRouter:
         prompt: str,
         system_instruction: str = "",
         preferred_provider: Optional[str] = None,
+        prefer_fast: bool = False,
     ) -> ModelResponse:
-        chain = self.available_chain(preferred_provider)
+        chain = self.available_chain(preferred_provider, prefer_fast=prefer_fast)
         errors: list[str] = []
 
         for provider in chain:
@@ -148,6 +172,7 @@ class ModelRouter:
                 st.requests_today += 1
                 st.healthy = True
                 st.last_error = None
+                self._record_latency(provider, elapsed)
                 return ModelResponse(
                     text=text,
                     provider=provider,
@@ -208,6 +233,7 @@ class ModelRouter:
                 st.requests_today += 1
                 st.healthy = True
                 st.last_error = None
+                self._record_latency(provider, elapsed)
                 return ToolTurnResponse(
                     text=text,
                     tool_calls=tool_calls,
@@ -490,17 +516,17 @@ class ModelRouter:
             messages.append({"role": "system", "content": system_instruction})
         messages.append({"role": "user", "content": prompt})
 
-        async with httpx.AsyncClient(timeout=45.0) as client:
-            resp = await client.post(
-                url,
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json={"model": model, "messages": messages, "temperature": 0.3},
-            )
-            if resp.status_code == 429:
-                raise RuntimeError(f"429 Rate limit from {url}")
-            resp.raise_for_status()
-            data = resp.json()
-            return data["choices"][0]["message"]["content"]
+        client = self._get_http_client()
+        resp = await client.post(
+            url,
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json={"model": model, "messages": messages, "temperature": 0.3},
+        )
+        if resp.status_code == 429:
+            raise RuntimeError(f"429 Rate limit from {url}")
+        resp.raise_for_status()
+        data = resp.json()
+        return data["choices"][0]["message"]["content"]
 
     async def _call_ollama(self, prompt: str, system_instruction: str) -> str:
         messages = []

@@ -46,6 +46,7 @@ class AivoVoice:
         self._tool_executor: Optional[ToolExecutorCallback] = None
         self._tool_declarations: list[dict[str, Any]] = []
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._genai_client: Any = None
         self._live_session: Any = None
 
         self._audio_out_q: queue.Queue[Optional[np.ndarray]] = queue.Queue()
@@ -64,10 +65,21 @@ class AivoVoice:
         self._tool_declarations = declarations
         self._tool_executor = executor
 
+    def _get_genai_client(self) -> Any:
+        from google import genai
+
+        api_key = get_api_key("gemini")
+        if not api_key:
+            return None
+        if self._genai_client is None:
+            self._genai_client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+        return self._genai_client
+
     def record_diagnostic(self, stage: str, detail: str, latency_ms: Optional[float] = None) -> None:
         entry: dict[str, Any] = {"ts": round(time.time(), 2), "stage": stage, "detail": detail[:160]}
         if latency_ms is not None:
             entry["latency_ms"] = round(latency_ms, 2)
+            logger.info("[PERF] %s: %s (%.2f ms)", stage, detail[:100], latency_ms)
         self._diagnostics_log.append(entry)
 
     def get_diagnostics(self) -> dict[str, Any]:
@@ -183,16 +195,21 @@ class AivoVoice:
         self._barge_in_event.clear()
 
         async def _speak_via_gemini_live() -> None:
-            from google import genai
-
-            api_key = get_api_key("gemini")
-            if not api_key:
+            client = self._get_genai_client()
+            if client is None:
                 self._last_tts_error = "Gemini API key not configured"
                 return
             t0 = time.perf_counter()
             first_audio = False
             try:
-                client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+                # Reuse active live session if connected (eliminates ~1.5s WS handshake)
+                if self._live_session is not None:
+                    await self._live_session.send_realtime_input(
+                        text=f"Speak this exact message naturally: {cleaned}"
+                    )
+                    self.record_diagnostic("TTS_REUSE", f"Sent on active Gemini Live session", round((time.perf_counter() - t0) * 1000.0, 2))
+                    return
+
                 config = self._build_live_config(with_tools=False)
                 async with client.aio.live.connect(model=GEMINI_LIVE_MODEL, config=config) as session:
                     await session.send_realtime_input(text=f"Speak this exact message naturally: {cleaned}")
@@ -225,7 +242,13 @@ class AivoVoice:
             else:
                 threading.Thread(target=lambda: asyncio.run(_speak_via_gemini_live()), daemon=True).start()
         else:
-            asyncio.run(_speak_via_gemini_live())
+            try:
+                asyncio.get_running_loop()
+                t = threading.Thread(target=lambda: asyncio.run(_speak_via_gemini_live()), daemon=True)
+                t.start()
+                t.join(timeout=30.0)
+            except RuntimeError:
+                asyncio.run(_speak_via_gemini_live())
 
     def test_speaker(self) -> dict[str, Any]:
         try:
@@ -382,7 +405,9 @@ class AivoVoice:
                     pass
 
             try:
-                client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+                client = self._get_genai_client()
+                if client is None:
+                    raise RuntimeError("Gemini API key not configured")
                 config = self._build_live_config(with_tools=True)
                 async with client.aio.live.connect(model=GEMINI_LIVE_MODEL, config=config) as session:
                     self._live_session = session
@@ -437,12 +462,14 @@ class AivoVoice:
                                 if resp.tool_call and resp.tool_call.function_calls:
                                     responses = []
                                     for fc in resp.tool_call.function_calls:
-                                        self.record_diagnostic("TOOL", f"Executing {fc.name}")
+                                        t_tool = time.perf_counter()
                                         self._emit_state_threadsafe({"type": "orb_state", "state": "executing", "status_text": "Working on it..."})
                                         if self._tool_executor:
                                             result = await self._tool_executor(fc.name, dict(fc.args or {}))
                                         else:
                                             result = {"status": "error", "error": "No tool executor wired"}
+                                        tool_ms = round((time.perf_counter() - t_tool) * 1000.0, 2)
+                                        self.record_diagnostic("TOOL", f"Executed {fc.name}", tool_ms)
                                         responses.append(
                                             types.FunctionResponse(
                                                 id=fc.id,

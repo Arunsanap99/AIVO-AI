@@ -179,14 +179,23 @@ export const AivoOrb: React.FC<AivoOrbProps> = ({ state, micLevel, ttsLevel, onC
       let rafId = 0
       let t = 0
       let smoothAmp = 0
+      let lastFrameTs = 0
 
-      const renderGl = () => {
+      const renderGl = (nowTs: number) => {
         if (document.hidden) {
           rafId = requestAnimationFrame(renderGl)
           return
         }
         const { state: st, micLevel: mic, ttsLevel: tts } = stateRef.current
         const targetAmp = st === 'listening' ? mic : st === 'speaking' ? tts : 0
+        // Adaptive frame pacing: ~30 FPS when idle/muted, full 60 FPS when active
+        const minInterval = (st === 'idle' || st === 'muted') && targetAmp < 0.01 ? 32 : 0
+        if (nowTs - lastFrameTs < minInterval) {
+          rafId = requestAnimationFrame(renderGl)
+          return
+        }
+        lastFrameTs = nowTs
+
         smoothAmp += (targetAmp - smoothAmp) * 0.25
         t += reducedMotion ? 0.004 : 0.02
 
