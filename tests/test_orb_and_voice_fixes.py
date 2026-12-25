@@ -10,14 +10,17 @@ from fastapi.testclient import TestClient
 from backend.api.main import app
 from backend.core.aivo_core.orchestrator import is_actionable_command
 from backend.database.db import Database
-from backend.engines.aivo_voice.voice import AivoVoice, GEMINI_INDIAN_MALE_VOICE
+from backend.engines.aivo_voice.voice import AivoVoice, CONSISTENT_INDIAN_MALE_VOICE
 
 
-def test_gemini_live_indian_male_voice_config() -> None:
+def test_consistent_indian_male_voice_and_generation_invalidation() -> None:
     voice = AivoVoice()
     status = voice.get_status()
-    assert GEMINI_INDIAN_MALE_VOICE in status["voice_name"]
-    assert status["voice_name"] == "Gemini Live (en-in-assistant-4)"
+    assert status["voice_name"] == CONSISTENT_INDIAN_MALE_VOICE
+    g0 = voice._generation_id
+    barge_ms = voice.interrupt_speech()
+    assert voice._generation_id == g0 + 1
+    assert barge_ms < 200.0
 
 
 def test_conversational_vs_actionable_classification() -> None:
@@ -52,7 +55,7 @@ def test_voice_diagnostic_endpoints_and_chat() -> None:
         res_tv = client.post("/api/voice/test-voice")
         assert res_tv.status_code == 200
         assert res_tv.json()["status"] == "ok"
-        assert "en-in-assistant-4" in res_tv.json()["voice"]
+        assert res_tv.json()["voice"] == CONSISTENT_INDIAN_MALE_VOICE
 
         res_ts = client.post("/api/voice/test-speaker")
         assert res_ts.status_code == 200

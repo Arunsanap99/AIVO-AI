@@ -132,12 +132,23 @@ class AivoCore:
             return {"kind": "conversation", "reply": reply}
 
         lower = cleaned.lower().rstrip(".!")
-        if lower in ("stop", "stop speaking", "be quiet", "shut up", "ruko"):
+        if lower in ("stop", "stop speaking", "be quiet", "shut up", "ruko", "wait", "hold on"):
             aivo_voice.interrupt_speech()
-            await self._emit_orb_state("idle", "Ready to help")
+            await self._emit_orb_state("interrupted", "Listening...")
             return {"kind": "control", "action": "speech_interrupted"}
 
-        if lower in ("wait, don't do that", "wait don't do that", "cancel", "cancel task", "abort", "stop task"):
+        if lower in ("haan", "yes", "theek hai", "okay", "ok"):
+            resumed = 0
+            for tid in list(self._pause_events.keys()):
+                if await self.resume_task(tid):
+                    resumed += 1
+            reply = "Continuing now." if resumed else "Ji, bataiye."
+            await self._save_conversation("assistant", reply, language)
+            if speak_reply and self.voice_feedback_enabled:
+                aivo_voice.speak(reply, language=language)
+            return {"kind": "control", "action": "acknowledged", "reply": reply}
+
+        if lower in ("nahi", "no", "rehne do", "wait, don't do that", "wait don't do that", "cancel", "cancel task", "abort", "stop task"):
             for tid in list(self._active_tasks.keys()):
                 await self.cancel_task(tid)
             reply = "Okay, cancelled."
