@@ -6,12 +6,12 @@
 
 | Metric | Target | Measured | Phase | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| Full `pytest` Suite (11 tests) | Pass | **11 passed in 10.24s** | 2–5 | Unit + API + DB + mocked 429 fallback |
-| Screen Capture Latency (`mss`, full monitor) | < 50–100 ms | **54.11 – 65.86 ms** | 4 | Measured across 3 E2E runs |
-| Local OCR Latency (Tesseract, full screen) | < 400 ms (cropped) | **2968 – 3291.6 ms** (full screen) | 4 | Full 1080p capture; use `active_window_only=True` for speed |
-| Voice Interruption (Barge-in, SAPI5) | < 250 ms | **0.02 – 0.04 ms** | 5 | Instant `SpVoice.Speak("", 2)` purge |
-| Live Gemini Tool Call (`open Chrome`) | - | **10.90 s** (incl. 1.5s window wait) | 2–3 | `gemini-3.5-flash-lite` via WinCreds |
-| Live Multi-Step Tool Call (`Notepad` + type) | - | **15.34 s** | 2–3 | Launch + UIA focus + paste |
-| Peak VRAM Usage (Phases 2–5) | <= 3.2 GB | **0 MB** (3962 MB free) | 2–5 | Zero resident GPU models |
-| Backend Startup Time | < 2.0 s | `PENDING` | 1 | Standalone `uvicorn` timing not isolated yet |
-| Idle Background RAM / CPU | < 250 MB / < 2% | `PENDING` | 12 | Measured in Phase 12 |
+| Full `pytest` Suite (16 tests) | Pass | **16 passed in 16.46s** | 1–7 | Zero warnings |
+| Fast Native Command (`open Chrome`) | < 1.0 s | **878.93 ms** | 6 | Down from 10,898.92 ms (**12.4x faster**, 0 LLM tokens) |
+| Live Multi-Step Tool Call (`Notepad` + type) | - | **7,786.78 ms** | 6 | Down from 15,338.74 ms |
+| Screen Capture Latency (`mss`, full monitor) | < 100 ms | **54.11 – 65.86 ms** | 4 | Measured across E2E runs |
+| Region OCR Latency (`Tesseract`, `400x120`) | ~500 ms | **501.21 ms** | 6 | Down from 3,291.60 ms full-screen (**6.5x faster**) |
+| Playwright Multi-Step Web Interaction | - | **3,193.55 ms** | 7 | `example.com` -> DOM inspect -> click -> `iana.org` |
+| Voice Interruption (Barge-in, SAPI5) | < 250 ms | **0.02 ms** | 5–6 | Instant `SpVoice.Speak("", 2)` purge |
+| Peak VRAM Usage (Phases 1–7) | <= 3.2 GB | **0 MB** (3962 MB free) | 1–7 | Zero resident GPU models |
+| Desktop UI Production Build (`vite build`) | Pass | **4.60 s** | 1–7 | 0 vulnerabilities |

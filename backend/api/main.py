@@ -17,6 +17,7 @@ from backend.database.db import db
 from backend.engines.aivo_operator.operator import aivo_operator
 from backend.engines.aivo_vision.vision import aivo_vision
 from backend.engines.aivo_voice.voice import aivo_voice
+from backend.engines.browser.browser_engine import browser_engine
 from backend.engines.system_control import native as sys_native
 from backend.security.credentials import delete_api_key, get_configured_providers, store_api_key
 
@@ -28,6 +29,8 @@ async def lifespan(_: FastAPI):
     await db.connect()
     yield
     await aivo_voice.stop_listening()
+    await browser_engine.close()
+    yield_done = True
     await db.close()
 
 
@@ -47,6 +50,15 @@ class TaskRequest(BaseModel):
     mode: str = "autonomous"
     priority: int = 5
     auto_approve_confirm: bool = False
+    depends_on: str | None = None
+
+
+class ModifyTaskRequest(BaseModel):
+    instruction: str
+
+
+class OverrideRequest(BaseModel):
+    enabled: bool
 
 
 class ConfirmRequest(BaseModel):
@@ -126,7 +138,47 @@ async def create_task(req: TaskRequest) -> dict[str, Any]:
         mode=req.mode,
         priority=req.priority,
         auto_approve_confirm=req.auto_approve_confirm,
+        depends_on=req.depends_on,
     )
+
+
+@app.post("/api/tasks/{task_id}/pause")
+async def pause_task(task_id: str) -> dict[str, Any]:
+    ok = await aivo_core.pause_task(task_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Task not active")
+    return {"status": "paused", "task_id": task_id}
+
+
+@app.post("/api/tasks/{task_id}/resume")
+async def resume_task(task_id: str) -> dict[str, Any]:
+    ok = await aivo_core.resume_task(task_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Task not active")
+    return {"status": "running", "task_id": task_id}
+
+
+@app.post("/api/tasks/{task_id}/modify")
+async def modify_task(task_id: str, req: ModifyTaskRequest) -> dict[str, Any]:
+    ok = await aivo_core.modify_task(task_id, req.instruction)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Task not active")
+    return {"status": "modified", "task_id": task_id}
+
+
+@app.post("/api/override")
+async def set_override(req: OverrideRequest) -> dict[str, Any]:
+    return aivo_core.set_manual_override(req.enabled)
+
+
+@app.post("/api/system/cleanup")
+async def system_cleanup() -> dict[str, Any]:
+    return sys_native.cleanup_disposable_caches()
+
+
+@app.get("/api/browser/tabs")
+async def list_browser_tabs() -> list[dict[str, Any]]:
+    return await browser_engine.list_tabs()
 
 
 @app.post("/api/tasks/{task_id}/confirm")
@@ -186,6 +238,22 @@ async def voice_speak(req: SpeakRequest) -> dict[str, Any]:
 async def voice_interrupt() -> dict[str, Any]:
     latency_ms = aivo_voice.interrupt_speech()
     return {"status": "interrupted", "latency_ms": latency_ms}
+
+
+@app.post("/api/voice/ptt/start")
+async def voice_ptt_start() -> dict[str, Any]:
+    return aivo_voice.start_push_to_talk()
+
+
+@app.post("/api/voice/ptt/stop")
+async def voice_ptt_stop() -> dict[str, Any]:
+    return await aivo_voice.stop_push_to_talk()
+
+
+@app.post("/api/voice/wake-word/{enabled}")
+async def voice_wake_word(enabled: bool) -> dict[str, Any]:
+    aivo_voice.wake_word_enabled = enabled
+    return {"wake_word_enabled": aivo_voice.wake_word_enabled}
 
 
 @app.websocket("/ws/events")

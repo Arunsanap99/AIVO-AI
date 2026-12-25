@@ -89,6 +89,23 @@ class AivoVision:
         self._last_gray_frame = small
         return changed_ratio >= threshold
 
+    def capture_region(self, left: int, top: int, width: int, height: int) -> Image.Image:
+        """Capture a specific screen region (much faster for region OCR)."""
+        with mss.MSS() as sct:
+            rect = {
+                "left": max(0, left),
+                "top": max(0, top),
+                "width": max(10, width),
+                "height": max(10, height),
+            }
+            shot = sct.grab(rect)
+            return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+
+    def extract_text_region(self, left: int, top: int, width: int, height: int) -> str:
+        """Fast region-based Tesseract OCR."""
+        img = self.capture_region(left, top, width, height)
+        return self.extract_text_ocr(img)
+
     def extract_text_ocr(self, img: Image.Image) -> str:
         """Run local Tesseract OCR (zero VRAM)."""
         try:

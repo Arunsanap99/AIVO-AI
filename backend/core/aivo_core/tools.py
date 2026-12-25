@@ -7,6 +7,7 @@ from typing import Any
 
 from backend.engines.aivo_operator.operator import aivo_operator
 from backend.engines.aivo_vision.vision import aivo_vision
+from backend.engines.browser.browser_engine import browser_engine
 from backend.engines.system_control import native as sys_native
 
 # Tools that mutate foreground window / keyboard / mouse and must hold _foreground_lock
@@ -154,6 +155,75 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["question"],
         },
     },
+    {
+        "name": "open_file_default",
+        "description": "Open a local file with its default Windows application.",
+        "parameters": {
+            "type": "object",
+            "properties": {"file_path": {"type": "string"}},
+            "required": ["file_path"],
+        },
+    },
+    {
+        "name": "browser_navigate",
+        "description": "Open a website URL in Playwright-controlled Chrome/Edge and return page title and text preview.",
+        "parameters": {
+            "type": "object",
+            "properties": {"url": {"type": "string"}},
+            "required": ["url"],
+        },
+    },
+    {
+        "name": "browser_inspect_dom",
+        "description": "Inspect interactive links, buttons, and inputs on the current browser page.",
+        "parameters": {
+            "type": "object",
+            "properties": {"limit": {"type": "integer"}},
+        },
+    },
+    {
+        "name": "browser_click",
+        "description": "Click a link or button in the browser by visible text or CSS selector.",
+        "parameters": {
+            "type": "object",
+            "properties": {"text_or_selector": {"type": "string"}},
+            "required": ["text_or_selector"],
+        },
+    },
+    {
+        "name": "browser_fill",
+        "description": "Fill an input field in the browser by placeholder or CSS selector.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "selector_or_placeholder": {"type": "string"},
+                "value": {"type": "string"},
+                "press_enter": {"type": "boolean"},
+            },
+            "required": ["selector_or_placeholder", "value"],
+        },
+    },
+    {
+        "name": "browser_download",
+        "description": "Download an authorized file URL and verify completion.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string"},
+                "dest_dir": {"type": "string"},
+            },
+            "required": ["url"],
+        },
+    },
+    {
+        "name": "web_extract_article",
+        "description": "Extract clean text from a webpage URL without opening a browser window.",
+        "parameters": {
+            "type": "object",
+            "properties": {"url": {"type": "string"}},
+            "required": ["url"],
+        },
+    },
 ]
 
 
@@ -196,4 +266,22 @@ async def execute_tool(name: str, args: dict[str, Any]) -> Any:
         return await aivo_vision.analyze_with_vlm(
             args["question"], active_window_only=bool(args.get("active_window_only", True))
         )
+    if name == "open_file_default":
+        return sys_native.open_file_default(args["file_path"])
+    if name == "browser_navigate":
+        return await browser_engine.navigate(args["url"])
+    if name == "browser_inspect_dom":
+        return await browser_engine.inspect_dom(limit=int(args.get("limit", 35)))
+    if name == "browser_click":
+        return await browser_engine.click(args["text_or_selector"])
+    if name == "browser_fill":
+        return await browser_engine.fill(
+            args["selector_or_placeholder"],
+            args["value"],
+            press_enter=bool(args.get("press_enter", False)),
+        )
+    if name == "browser_download":
+        return await browser_engine.download_file(args["url"], dest_dir=args.get("dest_dir"))
+    if name == "web_extract_article":
+        return await browser_engine.extract_article(args["url"])
     return {"status": "error", "error": f"Unknown tool: {name}"}

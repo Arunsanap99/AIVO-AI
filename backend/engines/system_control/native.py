@@ -172,3 +172,34 @@ def safe_delete_to_recycle_bin(file_path: str) -> dict[str, Any]:
     if res.returncode != 0:
         return {"status": "error", "error": res.stderr.strip() or "Recycle Bin delete failed"}
     return {"status": "recycled", "path": str(target)}
+
+
+def open_file_default(file_path: str) -> dict[str, Any]:
+    """Open a file with its default Windows application using os.startfile."""
+    p = Path(file_path)
+    if not p.exists():
+        return {"status": "error", "error": f"File not found: {file_path}"}
+    os.startfile(str(p))
+    return {"status": "opened", "path": str(p)}
+
+
+def cleanup_disposable_caches() -> dict[str, Any]:
+    """Safely clean ONLY disposable pip/download caches inside D:\\AVIO AI\\.cache (never user or project files)."""
+    from backend.config import BASE_DIR
+
+    cache_targets = [BASE_DIR / ".cache" / "pip" / "http-v2", BASE_DIR / ".cache" / "downloads"]
+    removed_bytes = 0
+    removed_files = 0
+    for target in cache_targets:
+        if not target.exists():
+            continue
+        for item in target.rglob("*"):
+            if item.is_file():
+                try:
+                    size = item.stat().st_size
+                    item.unlink()
+                    removed_bytes += size
+                    removed_files += 1
+                except OSError:
+                    continue
+    return {"status": "cleaned", "removed_files": removed_files, "freed_mb": round(removed_bytes / (1024**2), 2)}

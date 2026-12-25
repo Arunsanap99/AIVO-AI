@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
 
@@ -11,6 +12,10 @@ from backend.engines.system_control import native as sys_native
 
 # Dedicated single-threaded executor for Windows COM / UIA STA calls
 _UIA_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aivo-uia")
+
+# Cache validated window handles: title_key -> (hwnd, timestamp)
+_WINDOW_HANDLE_CACHE: dict[str, tuple[int, float]] = {}
+_CACHE_TTL_SECONDS = 5.0
 
 
 def _run_uia_discover_windows() -> list[dict[str, Any]]:
@@ -46,11 +51,26 @@ def _find_window(title_re: str):
     from pywinauto import Desktop
 
     desktop = Desktop(backend="uia")
+    key = title_re.lower().strip()
+    now = time.time()
+
+    # Check cached hwnd first and validate with Win32 IsWindow + IsWindowVisible
+    cached = _WINDOW_HANDLE_CACHE.get(key)
+    if cached and (now - cached[1]) <= _CACHE_TTL_SECONDS:
+        hwnd = cached[0]
+        user32 = ctypes.windll.user32
+        if user32.IsWindow(hwnd) and user32.IsWindowVisible(hwnd):
+            try:
+                return desktop.window(handle=hwnd)
+            except Exception:
+                pass
+
     # Try exact substring match first for reliability, then regex
     for win in desktop.windows():
         try:
             t = win.window_text()
-            if t and title_re.lower() in t.lower() and win.is_visible():
+            if t and key in t.lower() and win.is_visible():
+                _WINDOW_HANDLE_CACHE[key] = (win.handle, now)
                 return win
         except Exception:
             continue
