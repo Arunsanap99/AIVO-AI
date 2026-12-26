@@ -60,6 +60,16 @@ def _split_sentences(text: str) -> list[str]:
     return parts or [text.strip()]
 
 
+def _normalize_for_tts(text: str) -> str:
+    """Clean markdown/symbols and normalize technical tokens for clearer Indian pronunciation."""
+    s = re.sub(r"[`*_#]+", "", text)
+    s = s.replace("AIVO", "Aivo").replace("aivo", "Aivo")
+    s = re.sub(r"\b([CDEF]):\\", r"\1 drive ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\b([CDEF]):(?=\s|$|\.)", r"\1 drive", s, flags=re.IGNORECASE)
+    s = s.replace("127.0.0.1", "localhost")
+    return re.sub(r"\s+", " ", s).strip()
+
+
 class AivoVoice:
     """Provider-independent full-duplex voice engine with <200ms hardware barge-in and automatic fallback."""
 
@@ -394,7 +404,7 @@ class AivoVoice:
 
     def speak(self, text: str, async_mode: bool = True, language: Optional[str] = None) -> None:
         """Stream speech chunk-by-chunk in one locked Indian neural voice (cancellable by barge-in)."""
-        cleaned = text.strip()
+        cleaned = _normalize_for_tts(text)
         if not cleaned:
             return
         self._last_tts_error = None

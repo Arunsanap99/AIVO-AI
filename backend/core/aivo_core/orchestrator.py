@@ -171,7 +171,7 @@ class AivoCore:
             return {"kind": "control", "action": "tasks_cancelled", "cancelled_count": cancelled, "reply": reply}
 
         # Direct verified voice command: Open Autonomous Workspace UI
-        if any(k in lower for k in ("open the workspace", "open workspace", "show workspace")):
+        if "workspace" in lower and any(k in lower for k in ("open", "show", "launch")):
             await self.emit({"type": "ui_action", "action": "open_workspace"})
             reply = "Opening the workspace."
             await self._save_conversation("assistant", reply, language)
