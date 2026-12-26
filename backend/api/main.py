@@ -23,6 +23,7 @@ from backend.engines.aivo_voice.voice import aivo_voice
 from backend.engines.browser.browser_engine import browser_engine
 from backend.engines.cognitive.planner import decompose_objective
 from backend.engines.connect.remote import aivo_connect
+from backend.engines.desktop.controller import desktop_engine
 from backend.engines.developer.dev_engine import discover_dev_tools, get_git_workspace_status, run_authorized_cli
 from backend.engines.fullstack.state import fullstack_store
 from backend.engines.memory.memory_engine import memory_engine
@@ -507,6 +508,22 @@ async def get_fullstack_task(task_id: str) -> dict[str, Any]:
     if not task:
         raise HTTPException(status_code=404, detail="Full-stack task not found")
     return task
+
+
+# --- Phase G.2: Unified Desktop Control ---
+@app.get("/api/desktop/observe")
+async def desktop_observe(target_title: str | None = None) -> dict[str, Any]:
+    return await desktop_engine.observe_desktop(target_title=target_title)
+
+
+@app.get("/api/desktop/tasks")
+async def desktop_tasks_list(limit: int = 25) -> list[dict[str, Any]]:
+    return await desktop_engine.list_tasks(limit=limit)
+
+
+@app.post("/api/desktop/emergency-stop")
+async def desktop_emergency_stop() -> dict[str, Any]:
+    return desktop_engine.trigger_emergency_stop()
 
 
 @app.post("/api/developer/cli")
