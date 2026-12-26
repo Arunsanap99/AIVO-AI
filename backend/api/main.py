@@ -48,6 +48,16 @@ async def lifespan(_: FastAPI):
     await db.connect()
     aivo_voice.set_state_callback(aivo_core.emit, asyncio.get_running_loop())
     aivo_voice.configure_tools(TOOL_DEFINITIONS, execute_tool)
+
+    async def _auto_start_voice() -> None:
+        await asyncio.sleep(0.3)
+        try:
+            await aivo_voice.start_listening(aivo_core.handle_voice_transcript)
+        except Exception as exc:
+            logging.getLogger("aivo.api").warning("Auto-listen startup skipped: %s", exc)
+        aivo_voice.greet_once()
+
+    asyncio.create_task(_auto_start_voice())
     yield
     await aivo_voice.stop_listening()
     await browser_engine.close()

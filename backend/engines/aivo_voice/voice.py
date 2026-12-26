@@ -114,6 +114,7 @@ class AivoVoice:
         self._reconnect_attempts: int = 0
         self._active_voice_name: str = CONSISTENT_INDIAN_MALE_VOICE
         self._active_stt_provider: str = "groq-whisper"
+        self._greeted_this_session: bool = False
         self._diagnostics_log: deque[dict[str, Any]] = deque(maxlen=50)
         self._response_latencies_ms: deque[float] = deque(maxlen=50)
         self._barge_in_latencies_ms: deque[float] = deque(maxlen=50)
@@ -438,6 +439,15 @@ class AivoVoice:
             return {"status": "ok", "output_device": out_dev}
         except Exception as exc:
             return {"status": "error", "error": str(exc)}
+
+    def greet_once(self, phrase: str = "Hello! I'm Aivo. How can I help you?") -> dict[str, Any]:
+        """Greet user once per backend session; prevents duplicate greetings across reconnects."""
+        if self._greeted_this_session:
+            return {"status": "skipped", "reason": "already_greeted"}
+        self._greeted_this_session = True
+        self.speak(phrase, async_mode=True)
+        self.record_diagnostic("GREETING", f"Startup greeting queued via {self._active_voice_name}/{GEMINI_LIVE_VOICE_NAME}")
+        return {"status": "greeted", "phrase": phrase, "voice": self._active_voice_name}
 
     def test_voice(self) -> dict[str, Any]:
         phrase = "Hello! I'm Aivo. How can I help you?"
