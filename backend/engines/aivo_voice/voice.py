@@ -30,6 +30,7 @@ MODELS_DIR = BASE_DIR / "models" / "whisper"
 os.environ.setdefault("HF_HOME", str(BASE_DIR / ".cache" / "huggingface"))
 
 CONSISTENT_INDIAN_MALE_VOICE = "gemini-live:gemini-live-1"
+GROQ_ORPHEUS_AUTHORIZED: bool = os.environ.get("AIVO_ENABLE_GROQ_ORPHEUS", "").lower() in ("1", "true", "yes")
 GEMINI_LIVE_VOICE_NAME = "Charon"
 SUPPORTED_INDIAN_VOICES: dict[str, str] = {
     "gemini-live:gemini-live-1": "Gemini Live 1 Native Audio (Charon, Male, Indian Accent)",
@@ -408,8 +409,8 @@ class AivoVoice:
                 self.record_diagnostic("TTS_FALLBACK", f"Gemini Live cooldown {int(cooldown)}s ({msg[:60]})")
                 self._emit_state_threadsafe({"type": "voice_state", "tts_provider": "fallback", "error_hint": "Gemini quota cooldown — using fallback voice"})
 
-        # Fallback 1: Groq Orpheus male (English only, skip during cooldown)
-        if time.time() >= self._groq_orpheus_cooldown_until:
+        # Fallback 1: Groq Orpheus male (only attempted when explicitly authorized after terms acceptance)
+        if GROQ_ORPHEUS_AUTHORIZED and time.time() >= self._groq_orpheus_cooldown_until:
             try:
                 ok, ms = await self._stream_groq_orpheus_english(text, gen_id, t0)
                 if ok:
