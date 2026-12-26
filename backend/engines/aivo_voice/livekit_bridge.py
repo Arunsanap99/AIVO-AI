@@ -198,19 +198,22 @@ class LiveKitBridge:
                 pass
 
     async def disconnect(self) -> dict[str, Any]:
-        for t in self._sub_tasks:
-            if not t.done():
-                t.cancel()
+        tasks = [t for t in self._sub_tasks if not t.done()]
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         self._sub_tasks.clear()
-        if self.room is not None:
-            try:
-                await self.room.disconnect()
-            except Exception:
-                pass
+        self.connected = False
+        room = self.room
         self.room = None
         self.mic_source = None
         self.tts_source = None
-        self.connected = False
+        if room is not None:
+            try:
+                await asyncio.wait_for(room.disconnect(), timeout=3.0)
+            except Exception:
+                pass
         return {"status": "disconnected"}
 
     def get_status(self) -> dict[str, Any]:

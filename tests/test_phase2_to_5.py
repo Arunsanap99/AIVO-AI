@@ -64,16 +64,24 @@ async def test_confirmation_gate_approve_and_deny() -> None:
         )
         with patch("backend.core.aivo_core.orchestrator.model_router.generate_with_tools", new=AsyncMock(side_effect=[mock_turn_1, mock_turn_2])):
             task = await core.submit_task("Close nonexistent_app_xyz")
-            await asyncio.sleep(0.15)
-            row = await db.fetch_one("SELECT status FROM tasks WHERE id = ?", (task["id"],))
+            row = None
+            for _ in range(40):
+                row = await db.fetch_one("SELECT status FROM tasks WHERE id = ?", (task["id"],))
+                if row and row["status"] == "awaiting_confirmation":
+                    break
+                await asyncio.sleep(0.05)
             assert row is not None
             assert row["status"] == "awaiting_confirmation"
 
             # Deny the action
             ok = await core.confirm_task(task["id"], approved=False)
             assert ok is True
-            await asyncio.sleep(0.15)
-            row2 = await db.fetch_one("SELECT status FROM tasks WHERE id = ?", (task["id"],))
+            row2 = None
+            for _ in range(40):
+                row2 = await db.fetch_one("SELECT status FROM tasks WHERE id = ?", (task["id"],))
+                if row2 and row2["status"] == "cancelled":
+                    break
+                await asyncio.sleep(0.05)
             assert row2 is not None
             assert row2["status"] == "cancelled"
     finally:

@@ -547,14 +547,19 @@ class AivoVoice:
             t0 = time.perf_counter()
             try:
                 self._emit_state_threadsafe({"type": "voice_state", "speaking": True, "tts_level": 0.4})
-                # Send short replies in ONE single Gemini Live session to save quota & eliminate extra handshakes
-                if self._active_voice_name.startswith("gemini-live:"):
+                # Send short replies in ONE single Gemini Live session to save quota & eliminate extra handshakes.
+                # When Gemini Live is in cooldown, pipeline Edge fallback sentences so sentence 1 plays sooner.
+                gemini_active = self._active_voice_name.startswith("gemini-live:") and time.time() >= self._gemini_cooldown_until
+                if gemini_active:
                     await self._stream_sentence_to_pcm(cleaned, gen_id, t0, language=language)
                 else:
-                    for sentence in _split_sentences(cleaned):
+                    sentences = _split_sentences(cleaned)
+                    for idx, sentence in enumerate(sentences):
                         if gen_id != self._generation_id or self._barge_in_event.is_set():
                             break
                         await self._stream_sentence_to_pcm(sentence, gen_id, t0, language=language)
+                        if idx == 0 and len(sentences) > 1:
+                            t0 = time.perf_counter()
             except asyncio.CancelledError:
                 return
             except Exception as exc:
@@ -860,6 +865,11 @@ class AivoVoice:
         self.mic_level = 0.0
         if self._listen_task and not self._listen_task.done():
             self._listen_task.cancel()
+            try:
+                await asyncio.wait_for(self._listen_task, timeout=2.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
+        self._listen_task = None
         if livekit_bridge.connected:
             await livekit_bridge.disconnect()
         self._emit_state_threadsafe({"type": "voice_state", "listening": False, "mic_level": 0.0})
