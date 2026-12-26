@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { Activity, Cpu, GitBranch, HardDrive, Shield, Sparkles, X } from 'lucide-react'
+import { Activity, Cpu, GitBranch, HardDrive, Shield, ShieldAlert, Sparkles, X } from 'lucide-react'
 
 const API_BASE = 'http://127.0.0.1:8765'
 
@@ -13,6 +13,8 @@ export const WorkspaceDrawer: React.FC<WorkspaceDrawerProps> = ({ open, onClose 
   const [metrics, setMetrics] = useState<any>(null)
   const [gitInfo, setGitInfo] = useState<any>(null)
   const [guardian, setGuardian] = useState<any>(null)
+  const [skills, setSkills] = useState<any[]>([])
+  const [offlineQueue, setOfflineQueue] = useState<any[]>([])
   const [objective, setObjective] = useState('')
   const [plan, setPlan] = useState<any>(null)
   const [loadingPlan, setLoadingPlan] = useState(false)
@@ -21,16 +23,20 @@ export const WorkspaceDrawer: React.FC<WorkspaceDrawerProps> = ({ open, onClose 
     if (!open) return
     const load = async () => {
       try {
-        const [sRes, mRes, gRes, secRes] = await Promise.all([
+        const [sRes, mRes, gRes, secRes, skRes, qRes] = await Promise.all([
           fetch(`${API_BASE}/api/system/storage`),
           fetch(`${API_BASE}/api/system/metrics`),
           fetch(`${API_BASE}/api/developer/git`),
           fetch(`${API_BASE}/api/security/guardian`),
+          fetch(`${API_BASE}/api/skills`),
+          fetch(`${API_BASE}/api/offline/queue`),
         ])
         if (sRes.ok) setStorage(await sRes.json())
         if (mRes.ok) setMetrics(await mRes.json())
         if (gRes.ok) setGitInfo(await gRes.json())
         if (secRes.ok) setGuardian(await secRes.json())
+        if (skRes.ok) setSkills(await skRes.json())
+        if (qRes.ok) setOfflineQueue(await qRes.json())
       } catch {
         // backend offline
       }
@@ -147,6 +153,19 @@ export const WorkspaceDrawer: React.FC<WorkspaceDrawerProps> = ({ open, onClose 
           )}
         </section>
 
+        {/* Skills & Offline Queue */}
+        <section className="p-3 rounded-xl bg-white/5 border border-white/10 space-y-1.5">
+          <div className="text-zinc-300 font-medium">Skills ({skills.length}) &amp; Offline Queue ({offlineQueue.length})</div>
+          <div className="text-zinc-400">
+            {skills.length === 0 ? 'No verified skills yet.' : skills.slice(0, 4).map((sk) => sk.name).join(', ')}
+          </div>
+          {offlineQueue.length > 0 && (
+            <div className="text-amber-300/90 text-[11px]">
+              Queued offline: {offlineQueue.slice(0, 3).map((q) => q.instruction).join(' | ')}
+            </div>
+          )}
+        </section>
+
         {/* Git Checkpoints */}
         <section className="p-3 rounded-xl bg-white/5 border border-white/10 space-y-1.5">
           <div className="flex items-center gap-2 text-zinc-300 font-medium">
@@ -157,6 +176,15 @@ export const WorkspaceDrawer: React.FC<WorkspaceDrawerProps> = ({ open, onClose 
             {gitInfo?.recent_commits || 'Loading...'}
           </pre>
         </section>
+
+        <button
+          type="button"
+          onClick={() => fetch(`${API_BASE}/api/emergency-stop`, { method: 'POST' })}
+          className="mt-auto flex items-center justify-center gap-2 py-2 rounded-xl bg-rose-600/85 hover:bg-rose-500 text-white font-medium cursor-pointer"
+        >
+          <ShieldAlert className="w-4 h-4" />
+          Emergency Stop
+        </button>
       </div>
     </div>
   )

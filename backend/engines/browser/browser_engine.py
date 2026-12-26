@@ -115,6 +115,14 @@ class BrowserEngine:
             tabs.append({"index": idx, "url": p.url, "title": await p.title()})
         return tabs
 
+    async def capture_screenshot(self, output_path: Optional[str] = None, full_page: bool = False) -> dict[str, Any]:
+        """Capture a real Playwright screenshot on D: for visual review & before/after verification."""
+        page = await self._ensure_page()
+        out = Path(output_path) if output_path else (BASE_DIR / ".cache" / "screenshots" / "browser_latest.png")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        await page.screenshot(path=str(out), full_page=full_page)
+        return {"status": "captured", "path": str(out), "url": page.url, "size_bytes": out.stat().st_size}
+
     async def download_file(self, url: str, dest_dir: Optional[str] = None) -> dict[str, Any]:
         """Download an authorized file with streaming size tracking and verification."""
         out_dir = Path(dest_dir) if dest_dir else (BASE_DIR / ".cache" / "downloads")
