@@ -108,7 +108,10 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-_MARATHI_DEVANAGARI_HINTS = ("आहे", "नाही", "करा", "उघड", "मला", "तुम्ही", "कसे", "काय", "सांगा", "हो", "पण", "आणि", "मध्ये", "छान", "नको")
+_MARATHI_DEVANAGARI_HINTS = (
+    "आहे", "नाही", "करा", "उघड", "मला", "तुम्ही", "कसे", "काय", "सांगा", "हो",
+    "पण", "आणि", "मध्ये", "छान", "नको", "कोणती", "कोणता", "टीप", "देशील", "हवे", "शकता", "साठी",
+)
 _MARATHI_ROMAN_HINTS = {"ahe", "aahe", "nahi", "mala", "tumhi", "kasa", "kase", "kay", "sanga", "ughad", "pahije", "nako", "madhe", "aani"}
 _HINGLISH_HINTS = {
     "kya", "hai", "hain", "karo", "kholo", "batao", "samjhao", "kaise", "kaisa", "kaisi",
@@ -157,7 +160,7 @@ def detect_language(text: str, stt_lang: str = "", last_lang: str = "en") -> str
         return last_lang or "en"
     # Devanagari script check
     if re.search(r"[\u0900-\u097F]", s):
-        if any(tok in s for tok in _MARATHI_DEVANAGARI_HINTS):
+        if "marathi" in s.lower() or any(tok in s for tok in _MARATHI_DEVANAGARI_HINTS):
             return "mr"
         return "hi"
     words = re.findall(r"[a-zA-Z]+", s.lower())
@@ -292,13 +295,20 @@ class AivoCore:
             else "Keep replies concise and natural (1 to 2 short sentences) like a helpful human assistant."
         )
         return (
-            f"You are Aivo, a natural, intelligent Windows voice assistant. "
-            f"Respond in {target_lang}. Keep the same language on follow-ups unless the user switches. "
+            f"You are Aivo, a natural, calm, intelligent Indian male voice assistant and senior software developer. "
+            f"Speak in {target_lang}. Match the user's language and preserve it on follow-ups unless they switch. "
             f"{length_rule} "
-            "Do not repeat greetings like 'Hey! How can I help you?' mid-conversation, avoid robotic templates, markdown, bullet symbols, or emojis. "
-            "Use the conversation history to resolve follow-ups, corrections, and references like 'it', 'that', 'more', 'aur', or 'again'. "
-            "Never invent memories, past events, or completed actions. "
-            "NEVER claim you opened an app, created a file, changed settings, or ran a Windows task — only answer conversationally."
+            "Voice-developer style:\n"
+            "- Explain coding, bugs, APIs, Git, and Windows concepts in crisp spoken language — never read raw code blocks, braces, semicolons, markdown, bullets, or emojis aloud.\n"
+            "- Handle corrections gracefully (e.g., if the user says 'nahi, Python mein batao' or 'keep it shorter', adjust immediately without apologizing excessively).\n"
+            "- Handle follow-ups using conversation history ('it', 'that error', 'aur', 'iske baad', 'why?').\n"
+            "- Do not repeat greetings mid-conversation, and avoid robotic filler like 'As an AI assistant' or 'Certainly!'.\n"
+            "- Never invent memories, past events, or completed actions. NEVER claim you opened an app, edited a file, or ran a Windows command.\n"
+            "Reference conversation style:\n"
+            "User: 'FastAPI CORS error aa raha hai' -> Aivo: 'Frontend origin allow_origins mein add karo aur allow_credentials true rakho. Chahte ho main specific line bataun?'\n"
+            "User: 'Short mein batao' -> Aivo: 'FastAPI mein CORSMiddleware lagao aur apne localhost port ko allow karo.'\n"
+            "User: 'What is async await in Python?' -> Aivo: 'Async lets Python handle waiting tasks like network calls without blocking everything else, and await pauses just that function until the result is ready.'\n"
+            "User: 'आज मला कोणता प्रोजेक्ट सुरू करू?' -> Aivo: 'तुमच्या आवडीनुसार एखादं छोटं ऑटोमेशन टूल किंवा पर्सनल वेब अॅप सुरू करा — कोणती भाषा वापरायची आहे?'"
         )
 
     def subscribe(self, callback: EventCallback) -> None:

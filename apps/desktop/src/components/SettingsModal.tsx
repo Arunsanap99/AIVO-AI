@@ -46,10 +46,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [pipelineDiag, setPipelineDiag] = useState<Array<{ ts: number; stage: string; detail: string; latency_ms?: number }>>([])
   const [samples, setSamples] = useState<Array<{ filename: string; url: string }>>([])
   const [voicePrefs, setVoicePrefs] = useState<Record<string, string>>({
-    en: 'hi-IN-MadhurNeural',
+    en: 'en-IN-PrabhatNeural',
     hi: 'hi-IN-MadhurNeural',
     hinglish: 'hi-IN-MadhurNeural',
-    mr: 'hi-IN-MadhurNeural',
+    mr: 'mr-IN-ManoharNeural',
   })
   const [prefsMsg, setPrefsMsg] = useState('')
 
@@ -313,11 +313,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         onChange={(e) => saveVoicePref(lang, e.target.value)}
                         className="bg-[#080B10] border border-white/15 rounded-lg px-2 py-1 text-[11px]"
                       >
-                        <option value="en-US-AndrewMultilingualNeural">Andrew Multilingual (Natural Male)</option>
-                        <option value="en-US-BrianMultilingualNeural">Brian Multilingual (Natural Male)</option>
-                        <option value="hi-IN-MadhurNeural">hi-IN-MadhurNeural</option>
-                        <option value="en-IN-PrabhatNeural">en-IN-PrabhatNeural</option>
-                        <option value="mr-IN-ManoharNeural">mr-IN-ManoharNeural</option>
+                        <option value="en-IN-PrabhatNeural">en-IN-PrabhatNeural (Indian English Male)</option>
+                        <option value="hi-IN-MadhurNeural">hi-IN-MadhurNeural (Indian Hindi/Hinglish Male)</option>
+                        <option value="mr-IN-ManoharNeural">mr-IN-ManoharNeural (Indian Marathi Male)</option>
                       </select>
                     </label>
                   ))}

@@ -35,18 +35,14 @@ CONSISTENT_INDIAN_MALE_VOICE = "gemini-live:gemini-live-1"
 GROQ_ORPHEUS_AUTHORIZED: bool = os.environ.get("AIVO_ENABLE_GROQ_ORPHEUS", "").lower() in ("1", "true", "yes")
 GEMINI_LIVE_VOICE_NAME = "Charon"
 SUPPORTED_INDIAN_VOICES: dict[str, str] = {
-    "gemini-live:gemini-live-1": "Gemini Live 1 Native Audio (Charon, Male, Indian Accent)",
-    "en-US-AndrewMultilingualNeural": "Andrew Multilingual Male (Warm Natural)",
-    "en-US-BrianMultilingualNeural": "Brian Multilingual Male (Clear Natural)",
-    "hi-IN-MadhurNeural": "Indian Male (hi-IN-MadhurNeural)",
+    "gemini-live:gemini-live-1": "Gemini Live 1 Native Audio (Charon, Indian Male)",
     "en-IN-PrabhatNeural": "Indian English Male (en-IN-PrabhatNeural)",
-    "mr-IN-ManoharNeural": "Marathi Male (mr-IN-ManoharNeural)",
+    "hi-IN-MadhurNeural": "Indian Hindi/Hinglish Male (hi-IN-MadhurNeural)",
+    "mr-IN-ManoharNeural": "Indian Marathi Male (mr-IN-ManoharNeural)",
 }
 ALLOWED_FALLBACK_VOICES = {
-    "en-US-AndrewMultilingualNeural",
-    "en-US-BrianMultilingualNeural",
-    "hi-IN-MadhurNeural",
     "en-IN-PrabhatNeural",
+    "hi-IN-MadhurNeural",
     "mr-IN-ManoharNeural",
 }
 
@@ -282,10 +278,10 @@ class AivoVoice:
         import json as _json
 
         defaults = {
-            "en": "hi-IN-MadhurNeural",
+            "en": "en-IN-PrabhatNeural",
             "hi": "hi-IN-MadhurNeural",
             "hinglish": "hi-IN-MadhurNeural",
-            "mr": "hi-IN-MadhurNeural",
+            "mr": "mr-IN-ManoharNeural",
         }
         if not VOICE_PREFS_PATH.exists():
             return defaults
