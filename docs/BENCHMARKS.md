@@ -12,6 +12,7 @@
 | Real Windows App Open+Close (`notepad`) | **1,442.59 ms** | 1–2 s | Live E2E (`launched` → `closed`) |
 | Live Website Research (`example.com`) | **1,608.60 ms** | < 3 s | `trafilatura` + `<untrusted_data>` |
 | Live LLM Dynamic Planning (`plan_with_llm`) | **4,565.46 ms** | < 6 s | Structured 3-step JSON plan |
+| Phase F Autonomous Task App (Gen + QA v1 + Auto-Fix + QA v2 + CRUD) | **32,940.56 ms** | - | `score: 75 → 100`, `0.07%` pixel diff, `persisted_after_reload: true` |
 | Desktop UI Production Build (`vite build`) | **13.79 s** | Pass | `257.47 kB` JS (`79.32 kB` gzip) |
 | Peak VRAM Usage (All Current Modules) | **0 MB** | Low | Zero resident GPU models |
 | Physical Mic Multilingual Conversation | **PENDING** | Pass | Requires human speaker |

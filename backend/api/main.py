@@ -23,10 +23,11 @@ from backend.engines.aivo_voice.voice import aivo_voice
 from backend.engines.browser.browser_engine import browser_engine
 from backend.engines.cognitive.planner import decompose_objective
 from backend.engines.connect.remote import aivo_connect
-from backend.engines.developer.dev_engine import get_git_workspace_status, run_authorized_cli
+from backend.engines.developer.dev_engine import discover_dev_tools, get_git_workspace_status, run_authorized_cli
 from backend.engines.memory.memory_engine import memory_engine
 from backend.engines.productivity import documents as doc_engine
 from backend.engines.system_control import native as sys_native
+from backend.engines.visual_qa.qa_engine import inspect_page_visual_qa
 from backend.engines.workforce.skill_factory import skill_proactive_engine
 from backend.engines.workforce.supervisor import workforce_supervisor
 from backend.security.credentials import delete_api_key, get_configured_providers, store_api_key
@@ -476,6 +477,21 @@ async def cognitive_plan(req: PlanRequest) -> dict[str, Any]:
 @app.get("/api/developer/git")
 async def developer_git() -> dict[str, Any]:
     return get_git_workspace_status()
+
+
+@app.get("/api/developer/tools")
+async def developer_tools() -> dict[str, Any]:
+    return discover_dev_tools()
+
+
+class VisualQARequest(BaseModel):
+    url: str
+    tag: str = "manual"
+
+
+@app.post("/api/visual-qa/inspect")
+async def visual_qa_inspect(req: VisualQARequest) -> dict[str, Any]:
+    return await inspect_page_visual_qa(req.url, tag=req.tag)
 
 
 @app.post("/api/developer/cli")

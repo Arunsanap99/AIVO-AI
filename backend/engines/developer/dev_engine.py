@@ -109,6 +109,22 @@ def run_authorized_cli(
         return {"status": "error", "error": str(exc)}
 
 
+def discover_dev_tools() -> dict[str, Any]:
+    """Discover real installed development & AI tools on this machine."""
+    import shutil
+
+    candidates = ("git", "python", "pytest", "node", "npm", "code", "pwsh", "powershell", "ollama", "ffmpeg", "tesseract")
+    found: dict[str, str] = {}
+    missing: list[str] = []
+    for name in candidates:
+        path = shutil.which(name)
+        if path:
+            found[name] = path
+        else:
+            missing.append(name)
+    return {"installed": found, "missing": missing}
+
+
 def get_git_workspace_status(repo_dir: Optional[str] = None) -> dict[str, Any]:
     work_dir = repo_dir or str(BASE_DIR)
     st = run_authorized_cli(["git", "status", "--short"], cwd=work_dir, timeout_seconds=15)
