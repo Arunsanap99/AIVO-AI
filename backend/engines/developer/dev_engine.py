@@ -1,8 +1,9 @@
-"""Autonomous Developer & Authorized External CLI/Agent Controller."""
+"""Autonomous Developer & Structured-Policy External CLI Controller."""
 
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import subprocess
 from typing import Any, Optional
 
@@ -10,16 +11,64 @@ from backend.config import BASE_DIR
 from backend.security.policy import wrap_untrusted_content
 from backend.security.storage_guard import check_disk_space
 
-ALLOWED_CLI_BINARIES = {"git", "python", "pytest", "node", "npm", "code"}
-_BLOCKED_ARG_PATTERNS = ("reset --hard", "push --force", "clean -fd", "rm -rf", "del /s", "format ")
+# Structured per-binary subcommand allowlist (replaces naive denylist!)
+COMMAND_POLICY: dict[str, set[str]] = {
+    "git": {"status", "log", "diff", "branch", "rev-parse", "show"},
+    "python": {"-V", "--version", "-m"},
+    "pytest": {"-q", "-v", "--version", "-k", "--maxfail=1"},
+    "node": {"-v", "--version"},
+    "npm": {"-v", "--version", "test", "run"},
+    "code": {"--version", "--list-extensions"},
+}
+
+_SHELL_META_RE = re.compile(r"[;&|`$\r\n<>]")
+_ALLOWED_PYTHON_MODULES = {"pytest"}
+_ALLOWED_NPM_SCRIPTS = {"build", "dev", "lint", "test"}
 
 
-def _validate_cli_args(command: list[str]) -> Optional[str]:
-    joined = " ".join(command).lower()
-    for pat in _BLOCKED_ARG_PATTERNS:
-        if pat in joined:
-            return f"Blocked destructive CLI argument pattern: '{pat}'"
-    return None
+def _is_within_workspace(candidate: Path, workspace_root: Path) -> bool:
+    try:
+        candidate.resolve().relative_to(workspace_root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def validate_structured_command(command: list[str], cwd: Optional[str] = None) -> tuple[bool, str]:
+    """Validate executable, subcommand, arguments, shell metacharacters, and workspace isolation."""
+    if not command or not all(isinstance(a, str) and a for a in command):
+        return False, "Empty or invalid command arguments."
+
+    for arg in command:
+        if _SHELL_META_RE.search(arg):
+            return False, f"Shell metacharacter rejected in argument: '{arg}'"
+
+    exe = Path(command[0]).stem.lower()
+    if exe not in COMMAND_POLICY:
+        return False, f"Executable '{exe}' is not permitted by structured command policy."
+
+    if len(command) >= 2:
+        sub = command[1]
+        if sub not in COMMAND_POLICY[exe]:
+            return False, f"Subcommand/flag '{sub}' is not allowed for '{exe}'."
+        if exe == "python" and sub == "-m":
+            if len(command) < 3 or command[2] not in _ALLOWED_PYTHON_MODULES:
+                return False, "Only allowlisted Python modules may run via '-m'."
+        if exe == "npm" and sub == "run":
+            if len(command) < 3 or command[2] not in _ALLOWED_NPM_SCRIPTS:
+                return False, "Only allowlisted npm scripts may run via 'npm run'."
+
+    # Block path traversal outside workspace root
+    workspace_root = BASE_DIR.resolve()
+    target_cwd = Path(cwd).resolve() if cwd else workspace_root
+    if not _is_within_workspace(target_cwd, workspace_root):
+        return False, f"Working directory '{target_cwd}' escapes workspace root."
+
+    for arg in command[1:]:
+        if ".." in arg.replace("\\", "/").split("/"):
+            return False, f"Path traversal rejected in argument: '{arg}'"
+
+    return True, "ok"
 
 
 def run_authorized_cli(
@@ -27,20 +76,16 @@ def run_authorized_cli(
     cwd: Optional[str] = None,
     timeout_seconds: int = 45,
 ) -> dict[str, Any]:
-    """Execute an allowlisted local developer command and wrap output as untrusted data."""
-    if not command:
-        return {"status": "error", "error": "Empty command"}
-    exe = Path(command[0]).stem.lower()
-    if exe not in ALLOWED_CLI_BINARIES:
-        return {"status": "blocked", "error": f"Executable '{exe}' is not in the authorized CLI allowlist."}
-    arg_err = _validate_cli_args(command)
-    if arg_err:
-        return {"status": "blocked", "error": arg_err}
+    """Execute a policy-validated developer command and wrap output as untrusted data."""
+    ok, reason = validate_structured_command(command, cwd=cwd)
+    if not ok:
+        return {"status": "blocked", "error": reason}
 
     disk = check_disk_space()
     if disk["d_critical"]:
         return {"status": "blocked", "error": "Insufficient space on D: drive."}
 
+    exe = Path(command[0]).stem.lower()
     work_dir = cwd or str(BASE_DIR)
     try:
         proc = subprocess.run(
@@ -65,7 +110,6 @@ def run_authorized_cli(
 
 
 def get_git_workspace_status(repo_dir: Optional[str] = None) -> dict[str, Any]:
-    """Inspect real Git status and recent checkpoints for the Autonomous Workspace."""
     work_dir = repo_dir or str(BASE_DIR)
     st = run_authorized_cli(["git", "status", "--short"], cwd=work_dir, timeout_seconds=15)
     log = run_authorized_cli(["git", "log", "-n", "5", "--oneline"], cwd=work_dir, timeout_seconds=15)
@@ -73,7 +117,6 @@ def get_git_workspace_status(repo_dir: Optional[str] = None) -> dict[str, Any]:
 
 
 def scaffold_project(target_dir: str, project_name: str, template: str = "python_cli") -> dict[str, Any]:
-    """Scaffold a real starter software project on D: (guarded by storage_guard)."""
     target = Path(target_dir)
     if str(target).upper().startswith("C:") and not check_disk_space()["allow_c_writes"]:
         return {"status": "blocked", "error": "Refusing to scaffold project on critically full C: drive."}

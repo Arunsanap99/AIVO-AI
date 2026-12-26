@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Mic, MicOff, Settings, ShieldAlert, Sparkles } from 'lucide-react'
+import { Layers, Mic, MicOff, Settings, ShieldAlert, Sparkles } from 'lucide-react'
 import { AivoOrb, OrbState } from './components/AivoOrb'
 import { SettingsModal } from './components/SettingsModal'
+import { WorkspaceDrawer } from './components/WorkspaceDrawer'
 
 const API_BASE = 'http://127.0.0.1:8765'
 
@@ -29,6 +30,7 @@ export default function App() {
   const [wakeWordEnabled, setWakeWordEnabled] = useState(false)
   const [languageHint, setLanguageHint] = useState('auto')
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [workspaceOpen, setWorkspaceOpen] = useState(false)
 
   const wsRef = useRef<WebSocket | null>(null)
   const listeningRef = useRef(false)
@@ -207,6 +209,13 @@ export default function App() {
             Emergency Stop
           </button>
           <button
+            onClick={() => setWorkspaceOpen(true)}
+            className="p-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 transition cursor-pointer"
+            title="Autonomous Workspace"
+          >
+            <Layers className="w-4 h-4 text-zinc-300" />
+          </button>
+          <button
             onClick={() => setSettingsOpen(true)}
             className="p-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 transition cursor-pointer"
             title="Settings & Panels"
@@ -274,6 +283,7 @@ export default function App() {
         </button>
       </footer>
 
+      <WorkspaceDrawer open={workspaceOpen} onClose={() => setWorkspaceOpen(false)} />
       <SettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}

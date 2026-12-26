@@ -35,6 +35,13 @@ def test_developer_cli_allowlist_git_and_scaffold(tmp_path: Path) -> None:
     blocked = run_authorized_cli(["powershell", "-Command", "echo hi"])
     assert blocked["status"] == "blocked"
 
+    # Shell metacharacters, disallowed subcommands, and path traversal must be blocked
+    assert run_authorized_cli(["git", "reset", "--hard"])["status"] == "blocked"
+    assert run_authorized_cli(["git", "status;whoami"])["status"] == "blocked"
+    assert run_authorized_cli(["git", "log", "../../etc/passwd"])["status"] == "blocked"
+    assert run_authorized_cli(["python", "-m", "http.server"])["status"] == "blocked"
+    assert run_authorized_cli(["git", "status"], cwd="C:\\Windows")["status"] == "blocked"
+
     # Authorized git status wraps output as untrusted data
     git_res = get_git_workspace_status()
     assert git_res["status"] == "ok"
