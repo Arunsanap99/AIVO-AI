@@ -116,6 +116,8 @@ class AivoVoice:
         self._active_stt_provider: str = "groq-whisper"
         self._active_tts_provider: str = "gemini-live-1"
         self._gemini_cooldown_until: float = 0.0
+        self._groq_orpheus_cooldown_until: float = 0.0
+        self._groq_stt_cooldown_until: float = 0.0
         self._greeted_this_session: bool = False
         self._diagnostics_log: deque[dict[str, Any]] = deque(maxlen=50)
         self._response_latencies_ms: deque[float] = deque(maxlen=50)
@@ -406,13 +408,17 @@ class AivoVoice:
                 self.record_diagnostic("TTS_FALLBACK", f"Gemini Live cooldown {int(cooldown)}s ({msg[:60]})")
                 self._emit_state_threadsafe({"type": "voice_state", "tts_provider": "fallback", "error_hint": "Gemini quota cooldown — using fallback voice"})
 
-        # Fallback 1: Groq Orpheus male (English only, when org terms accepted)
-        try:
-            ok, ms = await self._stream_groq_orpheus_english(text, gen_id, t0)
-            if ok:
-                return ok, ms
-        except Exception as exc:
-            self.record_diagnostic("TTS_FALLBACK", f"Groq Orpheus skipped ({str(exc)[:60]}) -> hi-IN-MadhurNeural")
+        # Fallback 1: Groq Orpheus male (English only, skip during cooldown)
+        if time.time() >= self._groq_orpheus_cooldown_until:
+            try:
+                ok, ms = await self._stream_groq_orpheus_english(text, gen_id, t0)
+                if ok:
+                    return ok, ms
+            except Exception as exc:
+                msg = str(exc)
+                if "400" in msg or "terms" in msg.lower():
+                    self._groq_orpheus_cooldown_until = time.time() + 300.0
+                self.record_diagnostic("TTS_FALLBACK", f"Groq Orpheus skipped ({msg[:60]}) -> hi-IN-MadhurNeural")
 
         # Fallback 2: Verified non-Piper multilingual Indian male (edge-tts hi-IN-MadhurNeural)
         return await self._stream_edge_madhur_fallback(text, gen_id, t0)
@@ -687,7 +693,7 @@ class AivoVoice:
         """Multi-provider STT: Groq whisper-large-v3-turbo -> local faster-whisper fallback."""
         t0 = time.perf_counter()
         groq_key = get_api_key("groq")
-        if groq_key:
+        if groq_key and time.time() >= self._groq_stt_cooldown_until:
             try:
                 pcm_i16 = (np.clip(audio_f32, -1.0, 1.0) * 32767.0).astype(np.int16)
                 wav_buf = io.BytesIO()
@@ -719,6 +725,8 @@ class AivoVoice:
                     self.record_diagnostic("STT", f"[groq/{lang}] {txt}", self._last_stt_latency_ms)
                 return txt, lang, "groq-whisper"
             except Exception as exc:
+                if "429" in str(exc):
+                    self._groq_stt_cooldown_until = time.time() + 60.0
                 self.record_diagnostic("STT_FALLBACK", f"Groq STT failed ({exc}) -> local faster-whisper")
 
         loop = asyncio.get_running_loop()
