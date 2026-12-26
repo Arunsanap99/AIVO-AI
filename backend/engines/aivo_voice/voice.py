@@ -27,13 +27,15 @@ from backend.security.voice_auth import voice_auth
 logger = logging.getLogger("aivo.voice")
 
 MODELS_DIR = BASE_DIR / "models" / "whisper"
+PIPER_MODEL_PATH = BASE_DIR / "models" / "piper" / "hi_IN-rohan-medium.onnx"
 os.environ.setdefault("HF_HOME", str(BASE_DIR / ".cache" / "huggingface"))
 
-CONSISTENT_INDIAN_MALE_VOICE = "hi-IN-MadhurNeural"
+CONSISTENT_INDIAN_MALE_VOICE = "piper:hi_IN-rohan-medium" if PIPER_MODEL_PATH.exists() else "hi-IN-MadhurNeural"
 SUPPORTED_INDIAN_VOICES: dict[str, str] = {
-    "hi-IN-MadhurNeural": "Indian Male (Hindi/Hinglish/English)",
-    "en-IN-PrabhatNeural": "Indian English Male",
-    "hi-IN-SwaraNeural": "Indian Female (Hindi/Hinglish/English)",
+    "piper:hi_IN-rohan-medium": "Local Piper Indian Male (Offline, <100ms warm)",
+    "hi-IN-MadhurNeural": "Indian Male Neural (edge-tts fallback)",
+    "en-IN-PrabhatNeural": "Indian English Male (edge-tts)",
+    "hi-IN-SwaraNeural": "Indian Female Neural (edge-tts)",
 }
 
 TranscriptCallback = Callable[[str, str], Awaitable[None]]
@@ -83,6 +85,7 @@ class AivoVoice:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._http_client: Optional[httpx.AsyncClient] = None
         self._whisper_model: Any = None
+        self._piper_voice: Any = None
 
         self._audio_out_q: queue.Queue[Optional[tuple[int, np.ndarray]]] = queue.Queue()
         self._player_thread: Optional[threading.Thread] = None
@@ -234,12 +237,67 @@ class AivoVoice:
         self.record_diagnostic("VOICE", f"Locked voice to {voice_id}")
         return {"status": "ok", "voice_name": self._active_voice_name, "label": SUPPORTED_INDIAN_VOICES[voice_id]}
 
+    def _get_piper_voice(self) -> Any:
+        if self._piper_voice is not None:
+            return self._piper_voice
+        if not PIPER_MODEL_PATH.exists():
+            return None
+        from piper import PiperVoice
+
+        self._piper_voice = PiperVoice.load(str(PIPER_MODEL_PATH))
+        return self._piper_voice
+
+    async def _stream_piper_sentence(self, text: str, gen_id: int, t0: float) -> tuple[bool, float]:
+        """Synthesize via local Piper ONNX (hi_IN-rohan-medium) with <100ms warm first-audio latency."""
+        voice = self._get_piper_voice()
+        if voice is None:
+            return False, 0.0
+        sr = int(voice.config.sample_rate)
+        first_sent = False
+        first_ms = 0.0
+        loop = asyncio.get_running_loop()
+
+        def _synth() -> list[np.ndarray]:
+            chunks: list[np.ndarray] = []
+            for ch in voice.synthesize(text):
+                if gen_id != self._generation_id or self._barge_in_event.is_set():
+                    break
+                arr = ch.audio_int16_array.astype(np.float32) / 32768.0
+                if sr != self.output_sample_rate and len(arr) > 0:
+                    new_len = max(1, int(len(arr) * self.output_sample_rate / sr))
+                    arr = np.interp(np.linspace(0, len(arr) - 1, new_len), np.arange(len(arr)), arr).astype(np.float32)
+                chunks.append(arr)
+            return chunks
+
+        chunks = await loop.run_in_executor(None, _synth)
+        for arr in chunks:
+            if gen_id != self._generation_id or self._barge_in_event.is_set():
+                return first_sent, first_ms
+            if len(arr) == 0:
+                continue
+            if not first_sent:
+                first_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                first_sent = True
+                self._last_tts_latency_ms = first_ms
+                self._response_latencies_ms.append(first_ms)
+                self.record_diagnostic("TTS_PIPER", f"hi_IN-rohan-medium: {text}", first_ms)
+            self._enqueue_pcm(arr, gen_id)
+        return first_sent, first_ms
+
     async def _stream_sentence_to_pcm(self, text: str, gen_id: int, t0: float) -> tuple[bool, float]:
-        """Stream edge-tts MP3 chunks and decode/enqueue immediately as playable chunks arrive."""
-        import av
+        """Route to local Piper ONNX when selected (fallback: hi-IN-MadhurNeural edge-tts)."""
+        voice_id = self._active_voice_name
+        if voice_id.startswith("piper:"):
+            try:
+                ok, ms = await self._stream_piper_sentence(text, gen_id, t0)
+                if ok:
+                    return ok, ms
+            except Exception as exc:
+                self.record_diagnostic("TTS_FALLBACK", f"Piper failed ({exc}) -> hi-IN-MadhurNeural")
+            voice_id = "hi-IN-MadhurNeural"
+
         import edge_tts
 
-        voice_id = self._active_voice_name
         last_exc: Optional[Exception] = None
         for attempt in range(2):
             mp3_buf = bytearray()
