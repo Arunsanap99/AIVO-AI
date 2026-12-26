@@ -113,12 +113,18 @@ def extract_document_text(file_path: str) -> dict[str, Any]:
             txt = pytesseract.image_to_string(Image.open(str(p))).strip()
             return {"status": "ok", "path": str(p), "ext": ext, "text": txt, "classification": classify_document(txt)}
         if ext == ".pdf":
+            from pypdf import PdfReader
+
+            reader = PdfReader(str(p))
+            pages = [page.extract_text() or "" for page in reader.pages]
+            txt = "\n".join(pg.strip() for pg in pages if pg.strip())
             return {
-                "status": "missing_dependency",
+                "status": "ok",
                 "path": str(p),
                 "ext": ext,
-                "error": "Install pdfplumber or pypdf on D: to parse native PDF text.",
-                "text": "",
+                "pages": len(reader.pages),
+                "text": txt,
+                "classification": classify_document(txt),
             }
         return {"status": "unsupported", "path": str(p), "ext": ext, "text": ""}
     except Exception as exc:

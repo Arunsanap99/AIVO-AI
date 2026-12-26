@@ -169,10 +169,15 @@ def test_documents_classification_cross_validation_and_form_gate(tmp_path: Path)
     )
     assert cv_ok["consistent"] is True
 
-    # PDF reports missing_dependency honestly
+    # Native PDF extraction via pypdf is now installed
+    from pypdf import PdfWriter
+
     pdf_p = tmp_path / "sample.pdf"
-    pdf_p.write_bytes(b"%PDF-1.4")
-    assert doc_engine.extract_document_text(str(pdf_p))["status"] == "missing_dependency"
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    with pdf_p.open("wb") as f:
+        writer.write(f)
+    assert doc_engine.extract_document_text(str(pdf_p))["status"] == "ok"
 
 
 @pytest.mark.asyncio

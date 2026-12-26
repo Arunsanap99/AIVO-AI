@@ -21,10 +21,13 @@ from backend.engines.aivo_vision.vision import aivo_vision
 from backend.engines.aivo_voice.livekit_bridge import livekit_bridge
 from backend.engines.aivo_voice.voice import aivo_voice
 from backend.engines.browser.browser_engine import browser_engine
+from backend.engines.cognitive.planner import decompose_objective
 from backend.engines.connect.remote import aivo_connect
+from backend.engines.developer.dev_engine import get_git_workspace_status, run_authorized_cli
 from backend.engines.memory.memory_engine import memory_engine
 from backend.engines.productivity import documents as doc_engine
 from backend.engines.system_control import native as sys_native
+from backend.engines.workforce.skill_factory import skill_proactive_engine
 from backend.engines.workforce.supervisor import workforce_supervisor
 from backend.security.credentials import delete_api_key, get_configured_providers, store_api_key
 from backend.security.guardian import guardian
@@ -448,6 +451,51 @@ async def connect_revoke(device_name: str) -> dict[str, Any]:
 @app.post("/api/connect/rotate")
 async def connect_rotate() -> dict[str, Any]:
     return aivo_connect.rotate_secret()
+
+
+# --- Autonomous Cognitive Brain, Developer, Skills & Offline Queue ---
+class PlanRequest(BaseModel):
+    objective: str
+
+
+class CliRequest(BaseModel):
+    command: list[str]
+    cwd: str | None = None
+
+
+class ReminderRequest(BaseModel):
+    title: str
+    delay_seconds: float = 0.0
+
+
+@app.post("/api/cognitive/plan")
+async def cognitive_plan(req: PlanRequest) -> dict[str, Any]:
+    return decompose_objective(req.objective).to_dict()
+
+
+@app.get("/api/developer/git")
+async def developer_git() -> dict[str, Any]:
+    return get_git_workspace_status()
+
+
+@app.post("/api/developer/cli")
+async def developer_cli(req: CliRequest) -> dict[str, Any]:
+    return run_authorized_cli(req.command, cwd=req.cwd)
+
+
+@app.get("/api/skills")
+async def list_skills() -> list[dict[str, Any]]:
+    return await skill_proactive_engine.list_skills()
+
+
+@app.post("/api/proactive/reminders")
+async def add_reminder(req: ReminderRequest) -> dict[str, Any]:
+    return await skill_proactive_engine.add_reminder(req.title, req.delay_seconds)
+
+
+@app.get("/api/offline/queue")
+async def get_offline_queue() -> list[dict[str, Any]]:
+    return await skill_proactive_engine.list_offline_queue()
 
 
 @app.websocket("/ws/events")
