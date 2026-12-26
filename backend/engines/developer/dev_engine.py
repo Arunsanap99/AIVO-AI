@@ -11,6 +11,15 @@ from backend.security.policy import wrap_untrusted_content
 from backend.security.storage_guard import check_disk_space
 
 ALLOWED_CLI_BINARIES = {"git", "python", "pytest", "node", "npm", "code"}
+_BLOCKED_ARG_PATTERNS = ("reset --hard", "push --force", "clean -fd", "rm -rf", "del /s", "format ")
+
+
+def _validate_cli_args(command: list[str]) -> Optional[str]:
+    joined = " ".join(command).lower()
+    for pat in _BLOCKED_ARG_PATTERNS:
+        if pat in joined:
+            return f"Blocked destructive CLI argument pattern: '{pat}'"
+    return None
 
 
 def run_authorized_cli(
@@ -24,6 +33,9 @@ def run_authorized_cli(
     exe = Path(command[0]).stem.lower()
     if exe not in ALLOWED_CLI_BINARIES:
         return {"status": "blocked", "error": f"Executable '{exe}' is not in the authorized CLI allowlist."}
+    arg_err = _validate_cli_args(command)
+    if arg_err:
+        return {"status": "blocked", "error": arg_err}
 
     disk = check_disk_space()
     if disk["d_critical"]:

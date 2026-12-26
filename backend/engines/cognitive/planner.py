@@ -151,3 +151,52 @@ def replan_on_failure(plan: CognitivePlan, failed_step_id: str, error: str, max_
             s.status = "failed"
             return {"action": "escalate", "step_id": s.step_id, "error": error}
     return {"action": "not_found", "step_id": failed_step_id}
+
+
+async def plan_with_llm(objective: str, available_tools: list[str]) -> CognitivePlan:
+    """Use configured ModelRouter (Gemini/Groq/OpenRouter) for dynamic structured JSON planning.
+
+    Falls back cleanly to deterministic `decompose_objective` if offline or if JSON parsing fails.
+    """
+    import json as _json
+    from backend.core.model_router.router import model_router
+
+    sys_prompt = (
+        "You are AIVO AI's autonomous planning engine. "
+        "Return ONLY valid JSON with keys: intent (string), requires_internet (bool), "
+        "requires_approval (bool), steps (list of {step_id, description, tool_hint, depends_on, verify_criterion}). "
+        f"Available tools: {', '.join(available_tools[:30])}. Keep plans concise (2-6 steps)."
+    )
+    try:
+        resp = await model_router.generate(
+            prompt=f"Create an executable plan for this objective: {objective}",
+            system_instruction=sys_prompt,
+            prefer_fast=True,
+        )
+        raw = resp.text.strip()
+        # Strip optional markdown code fences
+        if raw.startswith("```"):
+            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.DOTALL).strip()
+        parsed = _json.loads(raw)
+        raw_steps = parsed.get("steps") or []
+        if not raw_steps:
+            return decompose_objective(objective)
+        steps = [
+            PlanStep(
+                step_id=str(s.get("step_id", f"s{i}")),
+                description=str(s.get("description", "")),
+                tool_hint=str(s.get("tool_hint", "auto")),
+                depends_on=[str(d) for d in (s.get("depends_on") or [])],
+                verify_criterion=str(s.get("verify_criterion", "verified")),
+            )
+            for i, s in enumerate(raw_steps[:8], start=1)
+        ]
+        return CognitivePlan(
+            objective=objective,
+            intent=str(parsed.get("intent", classify_intent(objective)["intent"])),
+            requires_internet=bool(parsed.get("requires_internet", False)),
+            requires_approval=bool(parsed.get("requires_approval", False)),
+            steps=steps,
+        )
+    except Exception:
+        return decompose_objective(objective)

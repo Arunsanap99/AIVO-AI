@@ -8,6 +8,9 @@ from typing import Any
 from backend.engines.aivo_operator.operator import aivo_operator
 from backend.engines.aivo_vision.vision import aivo_vision
 from backend.engines.browser.browser_engine import browser_engine
+from backend.engines.developer.dev_engine import get_git_workspace_status, run_authorized_cli
+from backend.engines.memory.memory_engine import memory_engine
+from backend.engines.productivity import documents as doc_engine
 from backend.engines.system_control import native as sys_native
 
 # Tools that mutate foreground window / keyboard / mouse and must hold _foreground_lock
@@ -224,6 +227,74 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["url"],
         },
     },
+    {
+        "name": "discover_local_documents",
+        "description": "Discover local PDF/DOCX/XLSX/PPTX/TXT/image documents inside a directory.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "root_dir": {"type": "string"},
+                "query": {"type": "string"},
+                "limit": {"type": "integer"},
+            },
+            "required": ["root_dir"],
+        },
+    },
+    {
+        "name": "extract_document_text",
+        "description": "Extract text and document classification from a local PDF, DOCX, XLSX, PPTX, TXT, or image.",
+        "parameters": {
+            "type": "object",
+            "properties": {"file_path": {"type": "string"}},
+            "required": ["file_path"],
+        },
+    },
+    {
+        "name": "create_docx_report",
+        "description": "Create a formatted Word (.docx) document on disk.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "output_path": {"type": "string"},
+                "title": {"type": "string"},
+                "heading": {"type": "string"},
+                "body": {"type": "string"},
+            },
+            "required": ["output_path", "title", "heading", "body"],
+        },
+    },
+    {
+        "name": "git_workspace_status",
+        "description": "Inspect Git status and recent checkpoints of the repository.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "run_authorized_cli",
+        "description": "Run an allowlisted local dev command (git, python, pytest, node, npm, code).",
+        "parameters": {
+            "type": "object",
+            "properties": {"command": {"type": "array", "items": {"type": "string"}}},
+            "required": ["command"],
+        },
+    },
+    {
+        "name": "remember_fact",
+        "description": "Persist an important user preference or project fact in Aivo Memory.",
+        "parameters": {
+            "type": "object",
+            "properties": {"content": {"type": "string"}, "category": {"type": "string"}, "project": {"type": "string"}},
+            "required": ["content"],
+        },
+    },
+    {
+        "name": "recall_memory",
+        "description": "Recall stored preferences, facts, and project memories.",
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
+            "required": ["query"],
+        },
+    },
 ]
 
 
@@ -284,4 +355,24 @@ async def execute_tool(name: str, args: dict[str, Any]) -> Any:
         return await browser_engine.download_file(args["url"], dest_dir=args.get("dest_dir"))
     if name == "web_extract_article":
         return await browser_engine.extract_article(args["url"])
+    if name == "discover_local_documents":
+        return doc_engine.discover_local_documents(
+            args["root_dir"], query=args.get("query", ""), limit=int(args.get("limit", 25))
+        )
+    if name == "extract_document_text":
+        return doc_engine.extract_document_text(args["file_path"])
+    if name == "create_docx_report":
+        return doc_engine.create_docx_report(
+            args["output_path"], args["title"], [(args["heading"], args["body"])]
+        )
+    if name == "git_workspace_status":
+        return get_git_workspace_status()
+    if name == "run_authorized_cli":
+        return run_authorized_cli([str(c) for c in args["command"]])
+    if name == "remember_fact":
+        return await memory_engine.remember(
+            args["content"], category=args.get("category", "fact"), project=args.get("project", "global")
+        )
+    if name == "recall_memory":
+        return await memory_engine.recall(args["query"], limit=int(args.get("limit", 5)))
     return {"status": "error", "error": f"Unknown tool: {name}"}
