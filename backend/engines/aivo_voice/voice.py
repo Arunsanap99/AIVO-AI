@@ -21,6 +21,8 @@ import numpy as np
 from backend.config import BASE_DIR
 from backend.engines.aivo_voice.livekit_bridge import livekit_bridge
 from backend.security.credentials import get_api_key
+from backend.security.guardian import guardian
+from backend.security.voice_auth import voice_auth
 
 logger = logging.getLogger("aivo.voice")
 
@@ -651,6 +653,16 @@ class AivoVoice:
                                     in_speech = False
                                     silence_frames = 0
                                     if len(audio_data) >= int(self.sample_rate * 0.30):
+                                        if guardian.enabled and guardian.require_voice_auth:
+                                            v_res = voice_auth.verify(audio_data, sample_rate=self.sample_rate)
+                                            auth = guardian.authorize_command(
+                                                speaker_verified=bool(v_res.get("verified")),
+                                                spoof_suspected=bool(v_res.get("spoof", {}).get("is_spoof_suspected")),
+                                                source="voice",
+                                            )
+                                            if not auth.get("allowed"):
+                                                self.record_diagnostic("GUARDIAN_REJECT", str(auth.get("reason")))
+                                                continue
                                         text, lang, _ = await self.transcribe_with_fallback(audio_data)
                                         accepted, cleaned = self.should_accept_utterance(text)
                                         if accepted and cleaned and self._on_transcript:

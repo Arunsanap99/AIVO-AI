@@ -21,8 +21,14 @@ from backend.engines.aivo_vision.vision import aivo_vision
 from backend.engines.aivo_voice.livekit_bridge import livekit_bridge
 from backend.engines.aivo_voice.voice import aivo_voice
 from backend.engines.browser.browser_engine import browser_engine
+from backend.engines.connect.remote import aivo_connect
+from backend.engines.memory.memory_engine import memory_engine
+from backend.engines.productivity import documents as doc_engine
 from backend.engines.system_control import native as sys_native
+from backend.engines.workforce.supervisor import workforce_supervisor
 from backend.security.credentials import delete_api_key, get_configured_providers, store_api_key
+from backend.security.guardian import guardian
+from backend.security.voice_auth import voice_auth
 
 logging.basicConfig(level=getattr(logging, settings.aivo_log_level.upper(), logging.INFO))
 
@@ -318,6 +324,114 @@ async def voice_test_livekit() -> dict[str, Any]:
     status = livekit_bridge.get_status()
     await livekit_bridge.disconnect()
     return {"connect_result": conn, "status": status}
+
+
+# --- Phase 7.8: Guardian Security, Voice Auth & Smart Sleep ---
+class GuardianConfigRequest(BaseModel):
+    enabled: bool | None = None
+    require_voice_auth: bool | None = None
+    auto_lock_on_unauth: bool | None = None
+    auto_sleep_seconds: int | None = None
+
+
+class MemoryRequest(BaseModel):
+    content: str
+    category: str = "fact"
+    tags: str = ""
+
+
+class PairRequest(BaseModel):
+    device_name: str
+    ttl_seconds: int = 300
+
+
+@app.get("/api/security/guardian")
+async def get_guardian_status() -> dict[str, Any]:
+    return guardian.get_status()
+
+
+@app.post("/api/security/guardian")
+async def configure_guardian(req: GuardianConfigRequest) -> dict[str, Any]:
+    return guardian.configure(
+        enabled=req.enabled,
+        require_voice_auth=req.require_voice_auth,
+        auto_lock_on_unauth=req.auto_lock_on_unauth,
+        auto_sleep_seconds=req.auto_sleep_seconds,
+    )
+
+
+@app.post("/api/security/guardian/lock")
+async def guardian_lock(dry_run: bool = False) -> dict[str, Any]:
+    return guardian.lock_workstation(dry_run=dry_run)
+
+
+@app.post("/api/security/sleep/enter")
+async def smart_sleep_enter(dry_run: bool = False) -> dict[str, Any]:
+    return guardian.enter_smart_sleep(dry_run=dry_run)
+
+
+@app.post("/api/security/sleep/wake")
+async def smart_sleep_wake(dry_run: bool = False) -> dict[str, Any]:
+    return guardian.wake_from_smart_sleep(dry_run=dry_run)
+
+
+@app.get("/api/security/events")
+async def security_events() -> list[dict[str, Any]]:
+    return guardian.get_events()
+
+
+@app.get("/api/security/voice-auth")
+async def voice_auth_status() -> dict[str, Any]:
+    return voice_auth.get_status()
+
+
+@app.post("/api/security/voice-auth/reset")
+async def voice_auth_reset() -> dict[str, Any]:
+    return voice_auth.reset_profile()
+
+
+# --- Phase 10: Productivity & Document Discovery ---
+@app.get("/api/productivity/discover")
+async def productivity_discover(root_dir: str, query: str = "", limit: int = 25) -> list[dict[str, Any]]:
+    return doc_engine.discover_local_documents(root_dir, query=query, limit=limit)
+
+
+@app.get("/api/productivity/extract")
+async def productivity_extract(file_path: str) -> dict[str, Any]:
+    return doc_engine.extract_document_text(file_path)
+
+
+# --- Phase 11: Memory & Self-Improvement ---
+@app.post("/api/memory/remember")
+async def memory_remember(req: MemoryRequest) -> dict[str, Any]:
+    return await memory_engine.remember(req.content, category=req.category, tags=req.tags)
+
+
+@app.get("/api/memory/recall")
+async def memory_recall(query: str, limit: int = 5) -> list[dict[str, Any]]:
+    return await memory_engine.recall(query, limit=limit)
+
+
+@app.get("/api/memory/reflections")
+async def memory_reflections(limit: int = 20) -> list[dict[str, Any]]:
+    return await memory_engine.list_reflections(limit=limit)
+
+
+# --- Phase 12: Workforce Supervisor ---
+@app.get("/api/workforce/status")
+async def workforce_status() -> dict[str, Any]:
+    return workforce_supervisor.get_status()
+
+
+# --- Phase 14: Aivo Connect ---
+@app.get("/api/connect/status")
+async def connect_status() -> dict[str, Any]:
+    return aivo_connect.get_status()
+
+
+@app.post("/api/connect/pair")
+async def connect_pair(req: PairRequest) -> dict[str, Any]:
+    return aivo_connect.issue_pairing_token(req.device_name, ttl_seconds=req.ttl_seconds)
 
 
 @app.websocket("/ws/events")

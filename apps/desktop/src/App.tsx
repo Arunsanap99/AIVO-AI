@@ -31,6 +31,17 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false)
 
   const wsRef = useRef<WebSocket | null>(null)
+  const listeningRef = useRef(false)
+  const orbStateRef = useRef<OrbState>('idle')
+  const interruptTimerRef = useRef<number | undefined>(undefined)
+
+  useEffect(() => {
+    listeningRef.current = listening
+  }, [listening])
+
+  useEffect(() => {
+    orbStateRef.current = orbState
+  }, [orbState])
 
   const fetchSnapshot = useCallback(async () => {
     try {
@@ -82,23 +93,42 @@ export default function App() {
           if (data.type === 'audio_level') {
             setMicLevel(data.mic_level || 0)
             setTtsLevel(data.tts_level || 0)
-            if (data.speaking) setOrbState('speaking')
+            if (data.speaking) {
+              setOrbState('speaking')
+            } else if (orbStateRef.current === 'speaking') {
+              setOrbState(listeningRef.current ? 'listening' : 'idle')
+              setStatusText(listeningRef.current ? 'Listening...' : 'Ready to help')
+            }
           } else if (data.type === 'voice_state') {
+            if (typeof data.listening === 'boolean') {
+              setListening(data.listening)
+              listeningRef.current = data.listening
+            }
             if (data.error) {
               setOrbState('error')
               setStatusText('Microphone unavailable')
             } else if (data.interrupted) {
               setOrbState('interrupted')
               setStatusText('Interrupted — listening...')
+              if (interruptTimerRef.current) window.clearTimeout(interruptTimerRef.current)
+              interruptTimerRef.current = window.setTimeout(() => {
+                if (orbStateRef.current === 'interrupted') {
+                  setOrbState(listeningRef.current ? 'listening' : 'idle')
+                  setStatusText(listeningRef.current ? 'Listening...' : 'Ready to help')
+                }
+              }, 1100)
             } else if (data.speaking) {
               setOrbState('speaking')
               setStatusText('Speaking...')
+            } else if (data.muted) {
+              setOrbState('muted')
+              setStatusText('Muted')
             } else if (data.listening) {
               setOrbState('listening')
               setStatusText('Listening...')
             } else {
-              setOrbState('idle')
-              setStatusText('Ready to help')
+              setOrbState(listeningRef.current ? 'listening' : 'idle')
+              setStatusText(listeningRef.current ? 'Listening...' : 'Ready to help')
             }
           } else if (data.type === 'orb_state') {
             setOrbState(data.state as OrbState)
@@ -121,6 +151,7 @@ export default function App() {
     return () => {
       window.clearInterval(slowPoll)
       if (reconnectTimer) window.clearTimeout(reconnectTimer)
+      if (interruptTimerRef.current) window.clearTimeout(interruptTimerRef.current)
       wsRef.current?.close()
     }
   }, [fetchSnapshot])

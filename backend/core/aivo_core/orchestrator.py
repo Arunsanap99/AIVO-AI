@@ -184,7 +184,8 @@ class AivoCore:
                 await self._save_conversation("assistant", reply, language)
                 if speak_reply and self.voice_feedback_enabled:
                     aivo_voice.speak(reply[:280], language=language)
-                await self._emit_orb_state("idle", "Ready to help")
+                else:
+                    await self._emit_orb_state("listening" if aivo_voice.listening else "idle", "Listening..." if aivo_voice.listening else "Ready to help")
                 return {"kind": "conversation", "reply": reply, "provider": resp.provider}
             except Exception as exc:
                 err_reply = f"I couldn't reach an AI provider right now: {exc}"
@@ -579,7 +580,11 @@ class AivoCore:
         await self._save_conversation("assistant", summary)
         if self.voice_feedback_enabled or mode == "voice":
             aivo_voice.speak(summary[:240])
-        await self._emit_orb_state("idle", "Task completed")
+        else:
+            await self._emit_orb_state(
+                "listening" if aivo_voice.listening else "idle",
+                "Listening..." if aivo_voice.listening else "Task completed",
+            )
 
 
 aivo_core = AivoCore()
