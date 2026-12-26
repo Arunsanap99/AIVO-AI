@@ -462,9 +462,9 @@ class AivoCore:
                     f"{fast_app} उघडता आले नाही.",
                 )
             )
-            await self._save_conversation("assistant", reply, resolved_lang)
             if speak_reply and self.voice_feedback_enabled:
                 aivo_voice.speak(reply, language=resolved_lang)
+            await self._save_conversation("assistant", reply, resolved_lang)
             await self._emit_orb_state("listening" if aivo_voice.listening else "idle", reply)
             return {"kind": "task", "verified": ok, "app": fast_app, "result": res, "reply": reply, "language": resolved_lang}
 
@@ -503,9 +503,9 @@ class AivoCore:
                 if verified
                 else _localized(resolved_lang, "Failed to create project note.", "नोट नहीं बन पाया।", "Note create nahi ho paya.", "नोट तयार करता आली नाही.")
             )
-            await self._save_conversation("assistant", reply, resolved_lang)
             if speak_reply and self.voice_feedback_enabled:
                 aivo_voice.speak(reply, language=resolved_lang)
+            await self._save_conversation("assistant", reply, resolved_lang)
             return {"kind": "file_action", "verified": verified, "path": str(note_path), "reply": reply, "language": resolved_lang}
 
         if lower in ("okay, continue", "okay continue", "continue", "resume"):

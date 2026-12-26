@@ -36,11 +36,19 @@ GROQ_ORPHEUS_AUTHORIZED: bool = os.environ.get("AIVO_ENABLE_GROQ_ORPHEUS", "").l
 GEMINI_LIVE_VOICE_NAME = "Charon"
 SUPPORTED_INDIAN_VOICES: dict[str, str] = {
     "gemini-live:gemini-live-1": "Gemini Live 1 Native Audio (Charon, Male, Indian Accent)",
+    "en-US-AndrewMultilingualNeural": "Andrew Multilingual Male (Warm Natural)",
+    "en-US-BrianMultilingualNeural": "Brian Multilingual Male (Clear Natural)",
     "hi-IN-MadhurNeural": "Indian Male (hi-IN-MadhurNeural)",
     "en-IN-PrabhatNeural": "Indian English Male (en-IN-PrabhatNeural)",
     "mr-IN-ManoharNeural": "Marathi Male (mr-IN-ManoharNeural)",
 }
-ALLOWED_FALLBACK_VOICES = {"hi-IN-MadhurNeural", "en-IN-PrabhatNeural", "mr-IN-ManoharNeural"}
+ALLOWED_FALLBACK_VOICES = {
+    "en-US-AndrewMultilingualNeural",
+    "en-US-BrianMultilingualNeural",
+    "hi-IN-MadhurNeural",
+    "en-IN-PrabhatNeural",
+    "mr-IN-ManoharNeural",
+}
 
 TranscriptCallback = Callable[[str, str], Awaitable[None]]
 StateCallback = Callable[[dict[str, Any]], Awaitable[None]]
@@ -476,7 +484,12 @@ class AivoVoice:
                     return ok, ms
             except Exception as exc:
                 msg = str(exc)
-                cooldown = 60.0 if ("1011" in msg or "quota" in msg.lower() or "429" in msg) else 15.0
+                if "1011" in msg or "exceeded your current quota" in msg.lower():
+                    cooldown = 300.0
+                elif "quota" in msg.lower() or "429" in msg:
+                    cooldown = 60.0
+                else:
+                    cooldown = 15.0
                 self._gemini_cooldown_until = time.time() + cooldown
                 self.record_diagnostic("TTS_FALLBACK", f"Gemini Live cooldown {int(cooldown)}s ({msg[:60]})")
                 self._emit_state_threadsafe({"type": "voice_state", "tts_provider": "fallback", "error_hint": "Gemini quota cooldown — using fallback voice"})
@@ -771,7 +784,13 @@ class AivoVoice:
         from faster_whisper import WhisperModel
 
         MODELS_DIR.mkdir(parents=True, exist_ok=True)
-        self._whisper_model = WhisperModel(model_size, device="cpu", compute_type="int8", download_root=str(MODELS_DIR))
+        self._whisper_model = WhisperModel(
+            model_size,
+            device="cpu",
+            compute_type="int8",
+            cpu_threads=6,
+            download_root=str(MODELS_DIR),
+        )
         return self._whisper_model
 
     def _transcribe_local_whisper(self, audio_f32: np.ndarray) -> tuple[str, str]:
@@ -781,6 +800,7 @@ class AivoVoice:
             language=self.language_hint,
             vad_filter=True,
             beam_size=1,
+            without_timestamps=True,
             no_speech_threshold=0.6,
             log_prob_threshold=-1.0,
         )
