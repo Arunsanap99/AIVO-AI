@@ -57,9 +57,18 @@ async def lifespan(_: FastAPI):
             logging.getLogger("aivo.api").warning("Auto-listen startup skipped: %s", exc)
         aivo_voice.greet_once()
 
-    asyncio.create_task(_auto_start_voice())
+    import os
+
+    auto_task: asyncio.Task[Any] | None = None
+    if os.environ.get("AIVO_DISABLE_AUTO_VOICE", "").lower() not in ("1", "true", "yes"):
+        auto_task = asyncio.create_task(_auto_start_voice())
     yield
+    if auto_task is not None and not auto_task.done():
+        auto_task.cancel()
+        await asyncio.gather(auto_task, return_exceptions=True)
     await aivo_voice.stop_listening()
+    if livekit_bridge.room is not None or livekit_bridge.connected:
+        await livekit_bridge.disconnect()
     await browser_engine.close()
     await db.close()
 

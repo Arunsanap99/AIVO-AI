@@ -116,7 +116,10 @@ class AivoVoice:
 
         self._last_barge_in_ms: float = 0.0
         self._last_tts_latency_ms: float = 0.0
+        self._last_first_audible_ms: float = 0.0
         self._last_stt_latency_ms: float = 0.0
+        self._tts_gen_t0: dict[int, float] = {}
+        self._tts_gen_audible_logged: set[int] = set()
         self._last_tts_error: Optional[str] = None
         self._last_mic_error: Optional[str] = None
         self._last_spoken_text: str = ""
@@ -225,6 +228,11 @@ class AivoVoice:
                     )
                 try:
                     stream.write(chunk.reshape(-1, 1))
+                    if gen_id not in self._tts_gen_audible_logged and gen_id in self._tts_gen_t0:
+                        self._tts_gen_audible_logged.add(gen_id)
+                        aud_ms = round((time.perf_counter() - self._tts_gen_t0.pop(gen_id)) * 1000.0, 2)
+                        self._last_first_audible_ms = aud_ms
+                        self.record_diagnostic("TTS_FIRST_AUDIBLE", f"gen={gen_id} voice={self._active_tts_provider}", aud_ms)
                 except Exception:
                     # Stream was aborted mid-write by barge-in
                     continue
@@ -542,13 +550,20 @@ class AivoVoice:
         self._generation_id += 1
         gen_id = self._generation_id
         self._last_spoken_text = cleaned
+        self._tts_gen_t0[gen_id] = time.perf_counter()
+        if len(self._tts_gen_t0) > 16:
+            oldest = next(iter(self._tts_gen_t0))
+            self._tts_gen_t0.pop(oldest, None)
+            self._tts_gen_audible_logged.discard(oldest)
 
         async def _stream_tts() -> None:
-            t0 = time.perf_counter()
+            t0 = self._tts_gen_t0.get(gen_id, time.perf_counter())
+            prefetch_task: Optional[asyncio.Task[tuple[bool, float]]] = None
             try:
                 self._emit_state_threadsafe({"type": "voice_state", "speaking": True, "tts_level": 0.4})
                 # Send short replies in ONE single Gemini Live session to save quota & eliminate extra handshakes.
-                # When Gemini Live is in cooldown, pipeline Edge fallback sentences so sentence 1 plays sooner.
+                # When Gemini Live is in cooldown, pipeline Edge fallback sentences with 1-ahead prefetch so
+                # sentence 1 plays immediately and sentence order stays exact with minimal gaps.
                 gemini_active = self._active_voice_name.startswith("gemini-live:") and time.time() >= self._gemini_cooldown_until
                 if gemini_active:
                     await self._stream_sentence_to_pcm(cleaned, gen_id, t0, language=language)
@@ -557,12 +572,24 @@ class AivoVoice:
                     for idx, sentence in enumerate(sentences):
                         if gen_id != self._generation_id or self._barge_in_event.is_set():
                             break
-                        await self._stream_sentence_to_pcm(sentence, gen_id, t0, language=language)
-                        if idx == 0 and len(sentences) > 1:
-                            t0 = time.perf_counter()
+                        if prefetch_task is not None:
+                            await prefetch_task
+                            prefetch_task = None
+                        else:
+                            await self._stream_sentence_to_pcm(sentence, gen_id, t0, language=language)
+                        if idx + 1 < len(sentences) and gen_id == self._generation_id and not self._barge_in_event.is_set():
+                            next_t0 = time.perf_counter()
+                            prefetch_task = asyncio.create_task(
+                                self._stream_sentence_to_pcm(sentences[idx + 1], gen_id, next_t0, language=language)
+                            )
+                            t0 = next_t0
             except asyncio.CancelledError:
+                if prefetch_task is not None and not prefetch_task.done():
+                    prefetch_task.cancel()
                 return
             except Exception as exc:
+                if prefetch_task is not None and not prefetch_task.done():
+                    prefetch_task.cancel()
                 self._last_tts_error = str(exc)
                 self.record_diagnostic("TTS_ERROR", str(exc))
                 logger.error("TTS stream error: %s", exc)
@@ -1031,6 +1058,7 @@ class AivoVoice:
             "livekit": livekit_bridge.get_status(),
             "last_barge_in_ms": self._last_barge_in_ms,
             "last_tts_latency_ms": self._last_tts_latency_ms,
+            "last_first_audible_ms": self._last_first_audible_ms,
             "last_stt_latency_ms": self._last_stt_latency_ms,
             "latency_percentiles": self.get_latency_percentiles(),
             "last_mic_error": self._last_mic_error,
