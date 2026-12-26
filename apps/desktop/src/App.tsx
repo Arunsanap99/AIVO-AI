@@ -85,13 +85,18 @@ export default function App() {
 
   useEffect(() => {
     fetchSnapshot()
+    let disposed = false
     let reconnectTimer: number | undefined
 
     const connectWs = () => {
+      if (disposed) return
       const ws = new WebSocket('ws://127.0.0.1:8765/ws/events')
       wsRef.current = ws
-      ws.onopen = () => setOnline(true)
+      ws.onopen = () => {
+        if (!disposed) setOnline(true)
+      }
       ws.onmessage = (ev) => {
+        if (disposed) return
         try {
           const data = JSON.parse(ev.data)
           if (data.type === 'audio_level') {
@@ -108,6 +113,7 @@ export default function App() {
               setListening(data.listening)
               listeningRef.current = data.listening
             }
+            if (data.tts_provider) setActiveProvider(String(data.tts_provider))
             if (data.error) {
               setOrbState('error')
               setStatusText('Microphone unavailable')
@@ -147,6 +153,7 @@ export default function App() {
         }
       }
       ws.onclose = () => {
+        if (disposed) return
         setOnline(false)
         reconnectTimer = window.setTimeout(connectWs, 3000)
       }
@@ -155,6 +162,7 @@ export default function App() {
     connectWs()
     const slowPoll = window.setInterval(fetchSnapshot, 15000)
     return () => {
+      disposed = true
       window.clearInterval(slowPoll)
       if (reconnectTimer) window.clearTimeout(reconnectTimer)
       if (interruptTimerRef.current) window.clearTimeout(interruptTimerRef.current)
@@ -164,15 +172,17 @@ export default function App() {
 
   const toggleListening = async () => {
     try {
-      const endpoint = listening ? '/api/voice/listen/stop' : '/api/voice/listen/start'
+      const current = listeningRef.current
+      const endpoint = current ? '/api/voice/listen/stop' : '/api/voice/listen/start'
       const res = await fetch(`${API_BASE}${endpoint}`, { method: 'POST' })
       const data = await res.json()
       if (data.status === 'error') {
         setOrbState('error')
         setStatusText(data.error || 'Microphone unavailable')
       } else {
-        const next = !listening
+        const next = data.status === 'listening' || data.status === 'already_listening'
         setListening(next)
+        listeningRef.current = next
         setOrbState(next ? 'listening' : 'muted')
         setStatusText(next ? 'Listening...' : 'Muted')
       }

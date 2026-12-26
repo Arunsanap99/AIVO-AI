@@ -309,6 +309,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <label key={lang} className="flex items-center justify-between gap-2 text-xs text-zinc-300">
                       <span className="uppercase text-[10px] text-zinc-400">{lang}</span>
                       <select
+                        id={`voice-pref-${lang}`}
+                        name={`voice-pref-${lang}`}
                         value={voicePrefs[lang] || 'hi-IN-MadhurNeural'}
                         onChange={(e) => saveVoicePref(lang, e.target.value)}
                         className="bg-[#080B10] border border-white/15 rounded-lg px-2 py-1 text-[11px]"
