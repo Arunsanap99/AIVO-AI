@@ -809,16 +809,22 @@ class AivoVoice:
         model = self.load_whisper("base")
         # Gentle auto-gain for quiet Intel SST laptop microphones without clipping
         peak = float(np.max(np.abs(audio_f32))) if len(audio_f32) > 0 else 0.0
-        proc_audio = audio_f32 * min(8.0, 0.7 / peak) if 0.004 < peak < 0.25 else audio_f32
+        proc_audio = audio_f32 * min(10.0, 0.7 / peak) if 0.002 < peak < 0.25 else audio_f32
         segments, info = model.transcribe(
             proc_audio,
             language=self.language_hint,
+            initial_prompt="English, Hindi, Hinglish, Marathi conversation. Aivo, Notepad, Chrome, VS Code, workspace, note.",
             vad_filter=True,
             beam_size=1,
             without_timestamps=True,
             no_speech_threshold=0.75,
             log_prob_threshold=-1.4,
         )
+        detected_lang = getattr(info, "language", "unknown")
+        # Reject hallucinated unsupported languages (e.g. de/es on quiet noise bursts)
+        if not self.language_hint and detected_lang not in ("en", "hi", "mr"):
+            self.record_diagnostic("STT_LANG_REJECT", f"Dropped unsupported lang={detected_lang} (peak={peak:.4f})")
+            return "", detected_lang
         parts: list[str] = []
         for seg in segments:
             if getattr(seg, "no_speech_prob", 0.0) > 0.75 or getattr(seg, "avg_logprob", 0.0) < -1.4:
@@ -828,8 +834,8 @@ class AivoVoice:
                 parts.append(txt)
         joined = " ".join(parts).strip()
         if not joined:
-            self.record_diagnostic("STT_EMPTY", f"Local whisper returned empty (peak={peak:.4f}, dur={len(audio_f32)/self.sample_rate:.2f}s)")
-        return joined, getattr(info, "language", "unknown")
+            self.record_diagnostic("STT_EMPTY", f"Local whisper returned empty (lang={detected_lang}, peak={peak:.4f}, dur={len(audio_f32)/self.sample_rate:.2f}s)")
+        return joined, detected_lang
 
     async def transcribe_with_fallback(self, audio_f32: np.ndarray) -> tuple[str, str, str]:
         """Multi-provider STT: Groq whisper-large-v3-turbo -> local faster-whisper fallback."""
@@ -950,7 +956,7 @@ class AivoVoice:
         speech_buffer: list[np.ndarray] = []
         silence_frames = 0
         in_speech = False
-        noise_floor = 0.008
+        noise_floor = 0.001
         consecutive_loud = 0
         speech_onset_ts = 0.0
         last_level_emit = 0.0
@@ -1010,7 +1016,7 @@ class AivoVoice:
                             )
 
                         # Responsive barge-in & quiet-mic threshold: never drop soft laptop voice or block real speech
-                        threshold = max(0.022, noise_floor * 2.6) if self.speaking else max(0.008, noise_floor * 2.0)
+                        threshold = max(0.022, noise_floor * 2.6) if self.speaking else max(0.006, noise_floor * 2.5)
 
                         if rms > threshold:
                             if consecutive_loud == 0:

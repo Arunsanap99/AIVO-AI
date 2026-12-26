@@ -443,9 +443,9 @@ class AivoCore:
         if "workspace" in lower and any(k in lower for k in ("open", "show", "launch", "ओपन", "खोल", "उघड")):
             await self.emit({"type": "ui_action", "action": "open_workspace"})
             reply = _localized(resolved_lang, "Opening the workspace.", "वर्कस्पेस खोल रहा हूँ।", "Workspace khol raha hoon.", "वर्कस्पेस उघडतोय.")
-            await self._save_conversation("assistant", reply, resolved_lang)
             if speak_reply and self.voice_feedback_enabled:
                 aivo_voice.speak(reply, language=resolved_lang)
+            await self._save_conversation("assistant", reply, resolved_lang)
             return {"kind": "control", "action": "open_workspace", "reply": reply, "language": resolved_lang}
 
         # Direct verified multilingual fast-path: Open Notepad / Chrome / VS Code / Calc / etc.
@@ -486,9 +486,9 @@ class AivoCore:
             else:
                 names = ", ".join(f"{r['title'][:25]} ({r['status']})" for r in rows[:3])
                 reply = f"Recent tasks: {names}."
-            await self._save_conversation("assistant", reply, resolved_lang)
             if speak_reply and self.voice_feedback_enabled:
                 aivo_voice.speak(reply, language=resolved_lang)
+            await self._save_conversation("assistant", reply, resolved_lang)
             return {"kind": "task_list", "count": len(rows), "tasks": rows, "reply": reply, "language": resolved_lang}
 
         # Direct verified voice command: Create a note on D:
