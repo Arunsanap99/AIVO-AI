@@ -780,12 +780,50 @@ class AivoVoice:
             return True, cleaned
         return False, ""
 
+    def _register_cuda_dlls(self) -> None:
+        """Register pip-installed nvidia/*/bin DLL directories on D: for Windows CUDA loading."""
+        from pathlib import Path
+
+        site_nvidia = BASE_DIR / ".venv" / "Lib" / "site-packages" / "nvidia"
+        if not site_nvidia.is_dir():
+            return
+        for bin_dir in site_nvidia.glob("*/bin"):
+            if bin_dir.is_dir():
+                try:
+                    os.add_dll_directory(str(bin_dir))
+                except (AttributeError, OSError):
+                    pass
+                p = str(bin_dir)
+                if p not in os.environ.get("PATH", ""):
+                    os.environ["PATH"] = p + os.pathsep + os.environ.get("PATH", "")
+
     def load_whisper(self, model_size: str = "base") -> Any:
         if self._whisper_model is not None:
             return self._whisper_model
+        import ctranslate2
         from faster_whisper import WhisperModel
 
         MODELS_DIR.mkdir(parents=True, exist_ok=True)
+        self._register_cuda_dlls()
+
+        # Prefer RTX 2050 CUDA (float16, ~305 MiB VRAM, 4.5x faster warm) with safe CPU fallback
+        if ctranslate2.get_cuda_device_count() > 0:
+            for local_only in (True, False):
+                try:
+                    self._whisper_model = WhisperModel(
+                        model_size,
+                        device="cuda",
+                        compute_type="float16",
+                        download_root=str(MODELS_DIR),
+                        local_files_only=local_only,
+                    )
+                    self.record_diagnostic("STT_DEVICE", f"faster-whisper {model_size} loaded on CUDA (float16)")
+                    return self._whisper_model
+                except Exception as exc:
+                    if local_only:
+                        continue
+                    logger.warning("CUDA Whisper load failed, falling back to CPU: %s", exc)
+
         try:
             self._whisper_model = WhisperModel(
                 model_size,
@@ -803,6 +841,7 @@ class AivoVoice:
                 cpu_threads=6,
                 download_root=str(MODELS_DIR),
             )
+        self.record_diagnostic("STT_DEVICE", f"faster-whisper {model_size} loaded on CPU (int8)")
         return self._whisper_model
 
     def _transcribe_local_whisper(self, audio_f32: np.ndarray) -> tuple[str, str]:
