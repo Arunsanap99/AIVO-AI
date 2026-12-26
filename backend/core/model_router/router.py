@@ -67,12 +67,12 @@ class ModelRouter:
             "groq": ProviderStatus(
                 name="groq",
                 configured=bool(get_api_key("groq")),
-                default_model="llama-3.1-8b-instant",
+                default_model="openai/gpt-oss-120b",
             ),
             "openrouter": ProviderStatus(
                 name="openrouter",
                 configured=bool(get_api_key("openrouter")),
-                default_model="meta-llama/llama-3.3-70b-instruct:free",
+                default_model="nvidia/nemotron-3.5-lightning:free",
             ),
             "ollama": ProviderStatus(
                 name="ollama",

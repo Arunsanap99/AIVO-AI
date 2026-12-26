@@ -24,6 +24,7 @@ from backend.engines.browser.browser_engine import browser_engine
 from backend.engines.cognitive.planner import decompose_objective
 from backend.engines.connect.remote import aivo_connect
 from backend.engines.developer.dev_engine import discover_dev_tools, get_git_workspace_status, run_authorized_cli
+from backend.engines.fullstack.state import fullstack_store
 from backend.engines.memory.memory_engine import memory_engine
 from backend.engines.productivity import documents as doc_engine
 from backend.engines.system_control import native as sys_native
@@ -492,6 +493,20 @@ class VisualQARequest(BaseModel):
 @app.post("/api/visual-qa/inspect")
 async def visual_qa_inspect(req: VisualQARequest) -> dict[str, Any]:
     return await inspect_page_visual_qa(req.url, tag=req.tag)
+
+
+# --- Phase G.1: Full-Stack Autonomous Tasks ---
+@app.get("/api/fullstack/tasks")
+async def list_fullstack_tasks(limit: int = 25) -> list[dict[str, Any]]:
+    return await fullstack_store.list_tasks(limit=limit)
+
+
+@app.get("/api/fullstack/tasks/{task_id}")
+async def get_fullstack_task(task_id: str) -> dict[str, Any]:
+    task = await fullstack_store.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Full-stack task not found")
+    return task
 
 
 @app.post("/api/developer/cli")
