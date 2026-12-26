@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import json
 import re
 import uuid
@@ -107,6 +108,118 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+_MARATHI_DEVANAGARI_HINTS = ("आहे", "नाही", "करा", "उघड", "मला", "तुम्ही", "कसे", "काय", "सांगा", "हो", "पण", "आणि", "मध्ये", "छान", "नको")
+_MARATHI_ROMAN_HINTS = {"ahe", "aahe", "nahi", "mala", "tumhi", "kasa", "kase", "kay", "sanga", "ughad", "pahije", "nako", "madhe", "aani"}
+_HINGLISH_HINTS = {
+    "kya", "hai", "hain", "karo", "kholo", "batao", "samjhao", "kaise", "kaisa", "kaisi",
+    "mera", "meri", "mere", "aaj", "kal", "abhi", "haan", "nahi", "theek", "achha",
+    "acha", "bhai", "yaar", "isko", "usko", "mein", "me", "aur", "bhi", "kyu", "kyun",
+    "banao", "band", "chalao", "dikhao", "likho", "padho", "rehne", "ruko", "sunno", "suno",
+    "mujhe", "tum", "aap", "kitna", "kitne", "kahan", "kab", "kaun", "wala", "wali",
+}
+_ENGLISH_STOPWORDS = {
+    "the", "is", "are", "was", "were", "what", "why", "how", "when", "where", "who",
+    "can", "could", "would", "should", "tell", "explain", "please", "thank", "thanks",
+    "that", "this", "with", "from", "about", "more", "again", "give", "show", "your",
+}
+_QUESTION_PREFIXES = (
+    "what ", "what's ", "whats ", "why ", "why's ", "how ", "when ", "where ", "who ", "which ",
+    "is ", "are ", "was ", "were ", "can you explain", "can you tell", "could you explain",
+    "tell me about", "explain ", "describe ", "define ", "meaning of ", "difference between ",
+    "should i ", "do you know", "does ", "did ",
+)
+_CONVERSATIONAL_NON_ACTION_PATTERNS = (
+    "open source",
+    "open-source",
+    "make a joke",
+    "make me laugh",
+    "make sense",
+    "find out why",
+    "run out of",
+    "start over",
+    "create a joke",
+)
+_HIGH_RISK_WORDS = (
+    "delete ", "remove ", "uninstall ", "format ", "shutdown", "restart pc", "reboot ",
+    "send email", "send message", "submit form", "factory reset", "kill all",
+)
+_DETAIL_HINTS = (
+    "detail", "detailed", "step by step", "steps", "in depth", "thorough", "explain fully",
+    "elaborate", "samjhao detail", "vistar", "poora batao", "pura batao", "full explanation",
+    "give me examples", "with examples",
+)
+
+
+def detect_language(text: str, stt_lang: str = "", last_lang: str = "en") -> str:
+    """Detect English, Hindi, Hinglish, or Marathi reliably; preserve last_lang on short follow-ups."""
+    s = (text or "").strip()
+    if not s:
+        return last_lang or "en"
+    # Devanagari script check
+    if re.search(r"[\u0900-\u097F]", s):
+        if any(tok in s for tok in _MARATHI_DEVANAGARI_HINTS):
+            return "mr"
+        return "hi"
+    words = re.findall(r"[a-zA-Z]+", s.lower())
+    if not words:
+        return last_lang or "en"
+    # Short follow-ups preserve conversation language
+    if len(words) <= 2 and last_lang in ("hi", "hinglish", "mr", "en"):
+        wset = set(words)
+        if wset & _MARATHI_ROMAN_HINTS and "ahe" in wset or "ughad" in wset or "kay" in wset:
+            return "mr"
+        if wset & _HINGLISH_HINTS and not (wset <= {"me", "ok", "yes", "no"}):
+            return "hinglish"
+        return last_lang
+    wset = set(words)
+    hi_score = len(wset & _HINGLISH_HINTS)
+    mr_score = len(wset & _MARATHI_ROMAN_HINTS)
+    en_score = len(wset & _ENGLISH_STOPWORDS)
+    stt_norm = (stt_lang or "").lower().strip()
+    if mr_score >= 2 or (mr_score >= 1 and ("ahe" in wset or "aahe" in wset or "mala" in wset)):
+        return "mr"
+    if hi_score >= 2 or (hi_score >= 1 and hi_score >= en_score):
+        return "hinglish"
+    if stt_norm.startswith("mr"):
+        return "mr"
+    if stt_norm.startswith("hi"):
+        return "hinglish" if all(ord(c) < 128 for c in s) else "hi"
+    if en_score >= 1:
+        return "en"
+    return last_lang or "en"
+
+
+def is_detailed_request(text: str) -> bool:
+    lower = (text or "").lower()
+    return any(h in lower for h in _DETAIL_HINTS)
+
+
+def _localized(lang: str, en: str, hi: str, hinglish: str, mr: str) -> str:
+    if lang == "hi":
+        return hi
+    if lang == "hinglish":
+        return hinglish
+    if lang == "mr":
+        return mr
+    return en
+
+
+def _trim_for_speech(text: str, max_chars: int = 340) -> str:
+    """Trim speech cleanly on a sentence boundary instead of cutting a word in half."""
+    cleaned = text.strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    window = cleaned[:max_chars]
+    # Prefer last sentence terminator
+    for sep in (". ", "! ", "? ", "। "):
+        idx = window.rfind(sep)
+        if idx >= 40:
+            return window[: idx + 1].strip()
+    # Fallback to last word boundary
+    sp = window.rfind(" ")
+    return (window[:sp].strip() if sp > 20 else window).rstrip(",;:") + "."
+
+
 def is_actionable_command(text: str) -> bool:
     """Distinguish computer automation requests from conversational messages/questions."""
     lower = text.lower().strip()
@@ -114,9 +227,27 @@ def is_actionable_command(text: str) -> bool:
         return False
     if lower in ("hey aivo", "hi aivo", "hello aivo", "hi", "hello", "hey"):
         return False
+    if any(p in lower for p in _CONVERSATIONAL_NON_ACTION_PATTERNS):
+        return False
+    # Questions are conversational unless they explicitly ask to operate a Windows app/workspace
+    if (lower.endswith("?") or lower.startswith(_QUESTION_PREFIXES)) and not _match_fast_open_app(lower):
+        if not any(k in lower for k in ("open workspace", "show my current tasks", "list tasks", "create a note", "project note")):
+            return False
     if any(lower.startswith(v) or f" {v}" in lower for v in _ACTION_VERBS):
         return True
     return False
+
+
+def classify_intent(text: str) -> str:
+    """Classify input as control, approval_required, command, or conversation."""
+    lower = text.lower().strip().rstrip(".!")
+    if lower in ("stop", "stop speaking", "be quiet", "shut up", "ruko", "wait", "hold on", "nahi", "cancel", "cancel task", "abort", "stop task", "stop current task", "stop the current task", "haan", "yes", "theek hai", "okay", "ok", "continue", "resume"):
+        return "control"
+    if any(k in lower for k in _HIGH_RISK_WORDS):
+        return "approval_required"
+    if is_actionable_command(text):
+        return "command"
+    return "conversation"
 
 
 class AivoCore:
@@ -132,6 +263,43 @@ class AivoCore:
         self._emergency_stopped = False
         self.manual_override = False
         self.voice_feedback_enabled = True
+        self._recent_turns: deque[dict[str, str]] = deque(maxlen=12)
+        self._last_language: str = "en"
+        self._chat_gen_id: int = 0
+        self._greet_count: int = 0
+        aivo_voice.set_interrupt_callback(self._on_voice_interrupt)
+
+    def _on_voice_interrupt(self) -> None:
+        """Invalidate any in-flight conversational LLM generation immediately on barge-in."""
+        self._chat_gen_id += 1
+
+    def reset_conversation_context(self) -> None:
+        self._recent_turns.clear()
+        self._last_language = "en"
+        self._greet_count = 0
+
+    def _build_conversation_system_prompt(self, language: str, detailed: bool = False) -> str:
+        lang_map = {
+            "en": "English",
+            "hi": "Hindi (Devanagari script, natural conversational Hindi)",
+            "hinglish": "Hinglish (natural mix of Hindi and English in Roman script)",
+            "mr": "Marathi (natural conversational Marathi)",
+        }
+        target_lang = lang_map.get(language, "English")
+        length_rule = (
+            "The user asked for detail: give a clear, well-structured explanation in concise spoken-friendly points."
+            if detailed
+            else "Keep replies concise and natural (1 to 2 short sentences) like a helpful human assistant."
+        )
+        return (
+            f"You are Aivo, a natural, intelligent Windows voice assistant. "
+            f"Respond in {target_lang}. Keep the same language on follow-ups unless the user switches. "
+            f"{length_rule} "
+            "Do not repeat greetings like 'Hey! How can I help you?' mid-conversation, avoid robotic templates, markdown, bullet symbols, or emojis. "
+            "Use the conversation history to resolve follow-ups, corrections, and references like 'it', 'that', 'more', 'aur', or 'again'. "
+            "Never invent memories, past events, or completed actions. "
+            "NEVER claim you opened an app, created a file, changed settings, or ran a Windows task — only answer conversationally."
+        )
 
     def subscribe(self, callback: EventCallback) -> None:
         self._event_listeners.append(callback)
@@ -162,6 +330,8 @@ class AivoCore:
         return {"manual_override": self.manual_override}
 
     async def _save_conversation(self, role: str, content: str, language: str = "en") -> None:
+        if role in ("user", "assistant") and content.strip():
+            self._recent_turns.append({"role": role, "content": content.strip()})
         await db.execute(
             "INSERT INTO conversations (role, content, language, created_at) VALUES (?, ?, ?, ?)",
             (role, content, language, _utc_now()),
@@ -172,7 +342,7 @@ class AivoCore:
         self,
         text: str,
         mode: str = "autonomous",
-        language: str = "en",
+        language: str = "",
         speak_reply: bool = True,
     ) -> dict[str, Any]:
         """Route user input cleanly to either conversational reply or computer task execution."""
@@ -180,53 +350,93 @@ class AivoCore:
             auth = guardian.authorize_execution_path(source=mode)
             if not auth.get("allowed"):
                 return {"kind": "rejected", "reply": auth.get("message", "Unauthorized.")}
+
         cleaned = re.sub(r"^(hey|hi|ok)\s+aivo[,!\s]*", "", text.strip(), flags=re.IGNORECASE).strip()
+        resolved_lang = detect_language(cleaned or text, stt_lang=language, last_lang=self._last_language)
+        self._last_language = resolved_lang
+
+        # Cancel any obsolete in-flight chat reply & stop stale speech before answering the new utterance
+        self._chat_gen_id += 1
+        my_gen = self._chat_gen_id
+        if mode == "voice" and aivo_voice.speaking:
+            aivo_voice.interrupt_speech()
+
         if not cleaned or cleaned.lower() in ("hey aivo", "hi aivo", "hello aivo", "hi", "hello", "hey"):
-            await self._save_conversation("user", text.strip(), language)
-            reply = "Hey! What can I help you with?"
-            await self._save_conversation("assistant", reply, language)
+            await self._save_conversation("user", text.strip(), resolved_lang)
+            if self._greet_count == 0:
+                reply = _localized(
+                    resolved_lang,
+                    "Hey, what can I help you with?",
+                    "नमस्ते, बताइए क्या मदद करूं?",
+                    "Hey, bataiye kya help karun?",
+                    "नमस्कार, सांगा काय मदत करू?",
+                )
+            else:
+                reply = _localized(
+                    resolved_lang,
+                    "I'm listening.",
+                    "जी, सुन रहा हूँ।",
+                    "Haan, sun raha hoon.",
+                    "हो, ऐकतोय.",
+                )
+            self._greet_count += 1
+            await self._save_conversation("assistant", reply, resolved_lang)
             if speak_reply and self.voice_feedback_enabled:
-                aivo_voice.speak(reply, language=language)
-            await self._emit_orb_state("idle", "Ready to help")
-            return {"kind": "conversation", "reply": reply}
+                aivo_voice.speak(reply, language=resolved_lang)
+            await self._emit_orb_state("listening" if aivo_voice.listening else "idle", "Listening..." if aivo_voice.listening else "Ready to help")
+            return {"kind": "conversation", "reply": reply, "language": resolved_lang}
 
         lower = cleaned.lower().rstrip(".!")
-        if lower in ("stop", "stop speaking", "be quiet", "shut up", "ruko", "wait", "hold on"):
+        if lower in ("stop", "stop speaking", "be quiet", "shut up", "ruko", "wait", "hold on", "रुको", "थांबा"):
             aivo_voice.interrupt_speech()
             await self._emit_orb_state("interrupted", "Listening...")
-            return {"kind": "control", "action": "speech_interrupted"}
+            return {"kind": "control", "action": "speech_interrupted", "language": resolved_lang}
 
-        if lower in ("haan", "yes", "theek hai", "okay", "ok"):
+        if lower in ("haan", "yes", "theek hai", "okay", "ok", "हाँ", "हो"):
             resumed = 0
             for tid in list(self._pause_events.keys()):
                 if await self.resume_task(tid):
                     resumed += 1
-            reply = "Continuing now." if resumed else "Ji, bataiye."
-            await self._save_conversation("assistant", reply, language)
+            reply = (
+                _localized(resolved_lang, "Continuing now.", "आगे बढ़ा रहा हूँ।", "Continue kar raha hoon.", "पुढे चालू करतोय.")
+                if resumed
+                else _localized(resolved_lang, "Go ahead, I'm listening.", "जी, बताइए।", "Haan, bataiye.", "हो, सांगा.")
+            )
+            await self._save_conversation("assistant", reply, resolved_lang)
             if speak_reply and self.voice_feedback_enabled:
-                aivo_voice.speak(reply, language=language)
-            return {"kind": "control", "action": "acknowledged", "reply": reply}
+                aivo_voice.speak(reply, language=resolved_lang)
+            return {"kind": "control", "action": "acknowledged", "reply": reply, "language": resolved_lang}
 
-        if lower in ("nahi", "no", "rehne do", "wait, don't do that", "wait don't do that", "cancel", "cancel task", "abort", "stop task", "stop current task", "stop the current task"):
+        if lower in ("nahi", "no", "rehne do", "wait, don't do that", "wait don't do that", "cancel", "cancel task", "abort", "stop task", "stop current task", "stop the current task", "नहीं", "रद्द करो"):
             cancelled = 0
             for tid in list(self._active_tasks.keys()):
                 await self.cancel_task(tid)
                 cancelled += 1
-            reply = f"Stopped {cancelled} active task." if cancelled else "No active task right now."
-            await self._save_conversation("assistant", reply, language)
+            reply = (
+                _localized(
+                    resolved_lang,
+                    f"Stopped {cancelled} active task.",
+                    f"{cancelled} चल रहा टास्क रोक दिया।",
+                    f"{cancelled} active task rok diya.",
+                    f"{cancelled} सुरू टास्क थांबवले.",
+                )
+                if cancelled
+                else _localized(resolved_lang, "Nothing is running right now.", "अभी कोई टास्क नहीं चल रहा।", "Abhi koi task nahi chal raha.", "सध्या काही सुरू नाही.")
+            )
+            await self._save_conversation("assistant", reply, resolved_lang)
             if speak_reply and self.voice_feedback_enabled:
-                aivo_voice.speak(reply, language=language)
-            await self._emit_orb_state("idle", "Ready to help")
-            return {"kind": "control", "action": "tasks_cancelled", "cancelled_count": cancelled, "reply": reply}
+                aivo_voice.speak(reply, language=resolved_lang)
+            await self._emit_orb_state("listening" if aivo_voice.listening else "idle", "Ready to help")
+            return {"kind": "control", "action": "tasks_cancelled", "cancelled_count": cancelled, "reply": reply, "language": resolved_lang}
 
         # Direct verified voice command: Open Autonomous Workspace UI
-        if "workspace" in lower and any(k in lower for k in ("open", "show", "launch", "ओपन", "खोल")):
+        if "workspace" in lower and any(k in lower for k in ("open", "show", "launch", "ओपन", "खोल", "उघड")):
             await self.emit({"type": "ui_action", "action": "open_workspace"})
-            reply = "Opening the workspace."
-            await self._save_conversation("assistant", reply, language)
+            reply = _localized(resolved_lang, "Opening the workspace.", "वर्कस्पेस खोल रहा हूँ।", "Workspace khol raha hoon.", "वर्कस्पेस उघडतोय.")
+            await self._save_conversation("assistant", reply, resolved_lang)
             if speak_reply and self.voice_feedback_enabled:
-                aivo_voice.speak(reply, language=language)
-            return {"kind": "control", "action": "open_workspace", "reply": reply}
+                aivo_voice.speak(reply, language=resolved_lang)
+            return {"kind": "control", "action": "open_workspace", "reply": reply, "language": resolved_lang}
 
         # Direct verified multilingual fast-path: Open Notepad / Chrome / VS Code / Calc / etc.
         fast_app = _match_fast_open_app(lower)
@@ -235,31 +445,46 @@ class AivoCore:
             async with self._foreground_lock:
                 res = await execute_tool("open_application", {"app_name": fast_app})
             ok = isinstance(res, dict) and res.get("status") != "error"
-            reply = f"Opened {fast_app}." if ok else f"Could not open {fast_app}."
-            await self._save_conversation("assistant", reply, language)
+            reply = (
+                _localized(
+                    resolved_lang,
+                    f"Opened {fast_app}.",
+                    f"{fast_app} खोल दिया।",
+                    f"{fast_app} khol diya.",
+                    f"{fast_app} उघडले.",
+                )
+                if ok
+                else _localized(
+                    resolved_lang,
+                    f"Could not open {fast_app}.",
+                    f"{fast_app} नहीं खुल पाया।",
+                    f"{fast_app} open nahi ho paya.",
+                    f"{fast_app} उघडता आले नाही.",
+                )
+            )
+            await self._save_conversation("assistant", reply, resolved_lang)
             if speak_reply and self.voice_feedback_enabled:
-                aivo_voice.speak(reply, language=language)
+                aivo_voice.speak(reply, language=resolved_lang)
             await self._emit_orb_state("listening" if aivo_voice.listening else "idle", reply)
-            return {"kind": "task", "verified": ok, "app": fast_app, "result": res, "reply": reply}
+            return {"kind": "task", "verified": ok, "app": fast_app, "result": res, "reply": reply, "language": resolved_lang}
 
         # Direct verified voice command: Show current tasks
         if any(k in lower for k in ("show my current tasks", "show tasks", "list tasks", "what are my tasks")):
             rows = await db.fetch_all("SELECT title, status FROM tasks ORDER BY created_at DESC LIMIT 5")
             if not rows:
-                reply = "You have no tasks right now."
+                reply = _localized(resolved_lang, "You have no tasks right now.", "अभी कोई टास्क नहीं है।", "Abhi koi task nahi hai.", "सध्या कोणतेही टास्क नाहीत.")
             else:
                 names = ", ".join(f"{r['title'][:25]} ({r['status']})" for r in rows[:3])
                 reply = f"Recent tasks: {names}."
-            await self._save_conversation("assistant", reply, language)
+            await self._save_conversation("assistant", reply, resolved_lang)
             if speak_reply and self.voice_feedback_enabled:
-                aivo_voice.speak(reply, language=language)
-            return {"kind": "task_list", "count": len(rows), "tasks": rows, "reply": reply}
+                aivo_voice.speak(reply, language=resolved_lang)
+            return {"kind": "task_list", "count": len(rows), "tasks": rows, "reply": reply, "language": resolved_lang}
 
         # Direct verified voice command: Create a note on D:
         if any(k in lower for k in ("project note", "create a note", "make a note", "note on d")) and (
             "d drive" in lower or "d:" in lower or "create" in lower or "make" in lower
         ):
-            from pathlib import Path
             from backend.config import BASE_DIR
 
             notes_dir = BASE_DIR / ".cache" / "notes"
@@ -267,50 +492,86 @@ class AivoCore:
             note_path = notes_dir / f"project_note_{int(datetime.now().timestamp())}.txt"
             note_path.write_text(f"AIVO Project Note: {cleaned}\n", encoding="utf-8")
             verified = note_path.exists() and note_path.stat().st_size > 0
-            reply = f"Created and verified {note_path.name} on D drive." if verified else "Failed to create project note."
-            await self._save_conversation("assistant", reply, language)
+            reply = (
+                _localized(
+                    resolved_lang,
+                    f"Created {note_path.name} on D drive.",
+                    f"D ड्राइव पर {note_path.name} बना दिया।",
+                    f"D drive par {note_path.name} bana diya.",
+                    f"D ड्राइव्हवर {note_path.name} तयार केले.",
+                )
+                if verified
+                else _localized(resolved_lang, "Failed to create project note.", "नोट नहीं बन पाया।", "Note create nahi ho paya.", "नोट तयार करता आली नाही.")
+            )
+            await self._save_conversation("assistant", reply, resolved_lang)
             if speak_reply and self.voice_feedback_enabled:
-                aivo_voice.speak(reply, language=language)
-            return {"kind": "file_action", "verified": verified, "path": str(note_path), "reply": reply}
+                aivo_voice.speak(reply, language=resolved_lang)
+            return {"kind": "file_action", "verified": verified, "path": str(note_path), "reply": reply, "language": resolved_lang}
 
         if lower in ("okay, continue", "okay continue", "continue", "resume"):
             resumed = 0
             for tid in list(self._pause_events.keys()):
                 if await self.resume_task(tid):
                     resumed += 1
-            reply = "Resuming now." if resumed else "Nothing is paused right now."
-            await self._save_conversation("assistant", reply, language)
+            reply = (
+                _localized(resolved_lang, "Resuming now.", "वापस शुरू कर रहा हूँ।", "Resume kar raha hoon.", "पुन्हा सुरू करतोय.")
+                if resumed
+                else _localized(resolved_lang, "Nothing is paused right now.", "कुछ भी पॉज़ नहीं है।", "Kuch pause nahi hai.", "काही थांबलेले नाही.")
+            )
+            await self._save_conversation("assistant", reply, resolved_lang)
             if speak_reply and self.voice_feedback_enabled:
-                aivo_voice.speak(reply, language=language)
-            return {"kind": "control", "action": "resumed", "reply": reply}
+                aivo_voice.speak(reply, language=resolved_lang)
+            return {"kind": "control", "action": "resumed", "reply": reply, "language": resolved_lang}
 
-        await self._save_conversation("user", cleaned, language)
+        intent = classify_intent(cleaned)
+        await self._save_conversation("user", cleaned, resolved_lang)
 
-        if not is_actionable_command(cleaned):
+        if intent == "conversation":
             await self._emit_orb_state("thinking", "Thinking...")
             try:
-                sys_prompt = (
-                    "You are Aivo, a fast, natural Windows voice assistant. "
-                    "Reply in 1 short conversational sentence in the user's language (English/Hindi/Hinglish/Marathi). "
-                    "NEVER claim you opened an app, created a file, or ran an action — only answer questions conversationally."
+                detailed = is_detailed_request(cleaned)
+                sys_prompt = self._build_conversation_system_prompt(resolved_lang, detailed=detailed)
+                history = list(self._recent_turns)[-10:]
+                resp = await model_router.generate_chat(
+                    history,
+                    system_instruction=sys_prompt,
+                    prefer_fast=not detailed,
                 )
-                resp = await model_router.generate(cleaned, system_instruction=sys_prompt, prefer_fast=True)
+                # Discard stale reply if user interrupted or spoke again while LLM was generating
+                if my_gen != self._chat_gen_id:
+                    aivo_voice.record_diagnostic("BARGE_IN_DROP", f"Discarded stale reply (gen {my_gen} != {self._chat_gen_id})")
+                    return {"kind": "interrupted", "discarded": True, "language": resolved_lang}
+
                 reply = resp.text.strip()
-                aivo_voice.record_diagnostic("AI", f"{resp.provider} ({resp.model}): {reply}", resp.latency_ms)
-                await self._save_conversation("assistant", reply, language)
+                aivo_voice.record_diagnostic("AI", f"{resp.provider} ({resp.model}, {resolved_lang}): {reply}", resp.latency_ms)
+                await self._save_conversation("assistant", reply, resolved_lang)
                 if speak_reply and self.voice_feedback_enabled:
-                    aivo_voice.speak(reply[:280], language=language)
+                    aivo_voice.speak(_trim_for_speech(reply, max_chars=480 if detailed else 320), language=resolved_lang)
                 else:
                     await self._emit_orb_state("listening" if aivo_voice.listening else "idle", "Listening..." if aivo_voice.listening else "Ready to help")
-                return {"kind": "conversation", "reply": reply, "provider": resp.provider}
+                return {
+                    "kind": "conversation",
+                    "intent": intent,
+                    "reply": reply,
+                    "provider": resp.provider,
+                    "model": resp.model,
+                    "language": resolved_lang,
+                    "latency_ms": resp.latency_ms,
+                }
             except Exception as exc:
                 err_reply = f"I couldn't reach an AI provider right now: {exc}"
-                await self._save_conversation("assistant", err_reply, language)
+                await self._save_conversation("assistant", err_reply, resolved_lang)
                 await self._emit_orb_state("error", "Provider unavailable")
-                return {"kind": "conversation", "reply": err_reply, "error": str(exc)}
+                return {"kind": "conversation", "reply": err_reply, "error": str(exc), "language": resolved_lang}
 
         task = await self.submit_task(cleaned, mode=mode)
-        return {"kind": "task", "task": task, "reply": f"Working on: {task['title']}"}
+        return {
+            "kind": "task",
+            "intent": intent,
+            "task": task,
+            "language": resolved_lang,
+            "reply": f"Working on: {task['title']}",
+        }
 
     async def handle_voice_transcript(self, text: str, language: str = "en") -> Optional[dict[str, Any]]:
         cid = uuid.uuid4().hex[:8]

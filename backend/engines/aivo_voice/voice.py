@@ -65,12 +65,18 @@ def _split_sentences(text: str) -> list[str]:
 
 
 def _normalize_for_tts(text: str) -> str:
-    """Clean markdown/symbols and normalize technical tokens for clearer Indian pronunciation."""
-    s = re.sub(r"[`*_#]+", "", text)
+    """Clean markdown, links, symbols, and format natural pauses for Indian neural pronunciation."""
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)  # markdown links -> text
+    s = re.sub(r"https?://\S+", "", s)  # strip bare URLs
+    s = re.sub(r"^\s*[-*•]\s+", "", s, flags=re.MULTILINE)  # bullet markers
+    s = re.sub(r"[`*_#<>|~^]+", "", s)
+    s = s.replace("—", ", ").replace("–", ", ").replace(";", ",")
     s = s.replace("AIVO", "Aivo").replace("aivo", "Aivo")
     s = re.sub(r"\b([CDEF]):\\", r"\1 drive ", s, flags=re.IGNORECASE)
     s = re.sub(r"\b([CDEF]):(?=\s|$|\.)", r"\1 drive", s, flags=re.IGNORECASE)
     s = s.replace("127.0.0.1", "localhost")
+    s = re.sub(r"([.!?।]){2,}", r"\1", s)  # collapse repeated punctuation
+    s = re.sub(r"\s+([,.!?।])", r"\1", s)
     return re.sub(r"\s+", " ", s).strip()
 
 
@@ -94,6 +100,7 @@ class AivoVoice:
         self._active_response_task: Optional[asyncio.Task[Any]] = None
         self._on_transcript: Optional[TranscriptCallback] = None
         self._on_state: Optional[StateCallback] = None
+        self._on_interrupt: Optional[Callable[[], None]] = None
         self._tool_executor: Optional[ToolExecutorCallback] = None
         self._tool_declarations: list[dict[str, Any]] = []
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -161,6 +168,10 @@ class AivoVoice:
         self._on_state = cb
         if loop is not None:
             self._loop = loop
+
+    def set_interrupt_callback(self, cb: Optional[Callable[[], None]]) -> None:
+        """Register hook invoked on hardware barge-in to cancel in-flight LLM generation."""
+        self._on_interrupt = cb
 
     def _emit_state_threadsafe(self, payload: dict[str, Any]) -> None:
         if self._on_state and self._loop and not self._loop.is_closed():
@@ -579,6 +590,13 @@ class AivoVoice:
                 pass
             self._active_response_task = None
 
+        # Notify orchestrator to drop any in-flight LLM response generation
+        if self._on_interrupt is not None:
+            try:
+                self._on_interrupt()
+            except Exception:
+                pass
+
         # Drain queued audio frames
         while not self._audio_out_q.empty():
             try:
@@ -937,7 +955,8 @@ class AivoVoice:
                             if in_speech:
                                 speech_buffer.append(frame)
                                 silence_frames += 1
-                                if silence_frames >= 6:  # 360ms endpointing
+                                max_frames = int(15.0 / 0.06)  # 15s safety cap prevents stuck capture in noisy rooms
+                                if silence_frames >= 10 or len(speech_buffer) >= max_frames:  # 600ms endpointing respects natural pauses
                                     audio_data = np.concatenate(speech_buffer)
                                     speech_buffer.clear()
                                     in_speech = False

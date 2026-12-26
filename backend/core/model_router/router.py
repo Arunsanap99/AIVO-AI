@@ -190,6 +190,70 @@ class ModelRouter:
 
         raise RuntimeError("All AI providers failed or are unconfigured: " + " | ".join(errors))
 
+    async def generate_chat(
+        self,
+        messages: list[dict[str, str]],
+        system_instruction: str = "",
+        preferred_provider: Optional[str] = None,
+        prefer_fast: bool = False,
+        temperature: float = 0.45,
+        max_tokens: Optional[int] = None,
+    ) -> ModelResponse:
+        """Multi-turn chat generation preserving conversation history across provider fallback."""
+        chain = self.available_chain(preferred_provider, prefer_fast=prefer_fast)
+        errors: list[str] = []
+
+        for provider in chain:
+            start = time.perf_counter()
+            try:
+                if provider == "gemini":
+                    text = await self._call_gemini_chat(messages, system_instruction, temperature=temperature, max_tokens=max_tokens)
+                elif provider == "groq":
+                    text = await self._call_openai_compat_chat(
+                        url="https://api.groq.com/openai/v1/chat/completions",
+                        api_key=get_api_key("groq") or "",
+                        model=self.providers["groq"].default_model,
+                        messages=messages,
+                        system_instruction=system_instruction,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                    )
+                elif provider == "openrouter":
+                    text = await self._call_openai_compat_chat(
+                        url="https://openrouter.ai/api/v1/chat/completions",
+                        api_key=get_api_key("openrouter") or "",
+                        model=self.providers["openrouter"].default_model,
+                        messages=messages,
+                        system_instruction=system_instruction,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                    )
+                else:
+                    text = await self._call_ollama_chat(messages, system_instruction)
+
+                elapsed = (time.perf_counter() - start) * 1000.0
+                st = self.providers[provider]
+                st.requests_today += 1
+                st.healthy = True
+                st.last_error = None
+                self._record_latency(provider, elapsed)
+                return ModelResponse(
+                    text=text,
+                    provider=provider,
+                    model=st.default_model,
+                    latency_ms=round(elapsed, 2),
+                )
+            except Exception as exc:
+                msg = str(exc)
+                errors.append(f"{provider}: {msg}")
+                if "429" in msg or "rate" in msg.lower() or "quota" in msg.lower():
+                    self.mark_rate_limited(provider, cooldown_seconds=60.0, error=msg)
+                else:
+                    self.providers[provider].last_error = msg
+                    self.providers[provider].healthy = False
+
+        raise RuntimeError("All AI providers failed or are unconfigured: " + " | ".join(errors))
+
     async def generate_with_tools(
         self,
         messages: list[dict[str, Any]],
@@ -481,6 +545,91 @@ class ModelRouter:
                     )
                 )
             return (msg.get("content") or "").strip(), calls
+
+    async def _call_gemini_chat(
+        self,
+        messages: list[dict[str, str]],
+        system_instruction: str,
+        temperature: float = 0.45,
+        max_tokens: Optional[int] = None,
+    ) -> str:
+        from google import genai
+        from google.genai import types
+
+        api_key = get_api_key("gemini")
+        if not api_key:
+            raise RuntimeError("Gemini API key not configured")
+        client = genai.Client(api_key=api_key)
+        contents: list[types.Content] = []
+        for m in messages:
+            role = "model" if m.get("role") == "assistant" else "user"
+            txt = (m.get("content") or "").strip()
+            if txt:
+                contents.append(types.Content(role=role, parts=[types.Part.from_text(text=txt)]))
+        cfg_kwargs: dict[str, Any] = {
+            "system_instruction": system_instruction or None,
+            "temperature": temperature,
+        }
+        if max_tokens:
+            cfg_kwargs["max_output_tokens"] = max_tokens
+        response = await client.aio.models.generate_content(
+            model=self.providers["gemini"].default_model,
+            contents=contents,
+            config=types.GenerateContentConfig(**cfg_kwargs),
+        )
+        return response.text or ""
+
+    async def _call_openai_compat_chat(
+        self,
+        url: str,
+        api_key: str,
+        model: str,
+        messages: list[dict[str, str]],
+        system_instruction: str,
+        temperature: float = 0.45,
+        max_tokens: Optional[int] = None,
+    ) -> str:
+        if not api_key:
+            raise RuntimeError(f"API key missing for {url}")
+        oai_messages: list[dict[str, str]] = []
+        if system_instruction:
+            oai_messages.append({"role": "system", "content": system_instruction})
+        for m in messages:
+            txt = (m.get("content") or "").strip()
+            if txt:
+                oai_messages.append({"role": m.get("role", "user"), "content": txt})
+
+        payload: dict[str, Any] = {"model": model, "messages": oai_messages, "temperature": temperature}
+        if max_tokens:
+            payload["max_tokens"] = max_tokens
+
+        client = self._get_http_client()
+        resp = await client.post(
+            url,
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json=payload,
+        )
+        if resp.status_code == 429:
+            raise RuntimeError(f"429 Rate limit from {url}")
+        resp.raise_for_status()
+        data = resp.json()
+        return (data["choices"][0]["message"]["content"] or "").strip()
+
+    async def _call_ollama_chat(self, messages: list[dict[str, str]], system_instruction: str) -> str:
+        oai_messages = ([{"role": "system", "content": system_instruction}] if system_instruction else []) + [
+            {"role": m.get("role", "user"), "content": m.get("content", "")} for m in messages if m.get("content")
+        ]
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(
+                f"{settings.ollama_base_url}/api/chat",
+                json={
+                    "model": self.providers["ollama"].default_model,
+                    "messages": oai_messages,
+                    "stream": False,
+                },
+            )
+            resp.raise_for_status()
+            return (resp.json()["message"]["content"] or "").strip()
 
     async def _call_gemini(self, prompt: str, system_instruction: str) -> str:
         from google import genai
