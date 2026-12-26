@@ -27,6 +27,8 @@ from backend.security.voice_auth import voice_auth
 logger = logging.getLogger("aivo.voice")
 
 MODELS_DIR = BASE_DIR / "models" / "whisper"
+VOICE_PREFS_PATH = BASE_DIR / "backend" / "database" / "voice_preferences.json"
+VOICE_SAMPLES_DIR = BASE_DIR / ".cache" / "voice_samples"
 os.environ.setdefault("HF_HOME", str(BASE_DIR / ".cache" / "huggingface"))
 
 CONSISTENT_INDIAN_MALE_VOICE = "gemini-live:gemini-live-1"
@@ -34,7 +36,11 @@ GROQ_ORPHEUS_AUTHORIZED: bool = os.environ.get("AIVO_ENABLE_GROQ_ORPHEUS", "").l
 GEMINI_LIVE_VOICE_NAME = "Charon"
 SUPPORTED_INDIAN_VOICES: dict[str, str] = {
     "gemini-live:gemini-live-1": "Gemini Live 1 Native Audio (Charon, Male, Indian Accent)",
+    "hi-IN-MadhurNeural": "Indian Male (hi-IN-MadhurNeural)",
+    "en-IN-PrabhatNeural": "Indian English Male (en-IN-PrabhatNeural)",
+    "mr-IN-ManoharNeural": "Marathi Male (mr-IN-ManoharNeural)",
 }
+ALLOWED_FALLBACK_VOICES = {"hi-IN-MadhurNeural", "en-IN-PrabhatNeural", "mr-IN-ManoharNeural"}
 
 TranscriptCallback = Callable[[str, str], Awaitable[None]]
 StateCallback = Callable[[dict[str, Any]], Awaitable[None]]
@@ -120,6 +126,7 @@ class AivoVoice:
         self._groq_orpheus_cooldown_until: float = 0.0
         self._groq_stt_cooldown_until: float = 0.0
         self._greeted_this_session: bool = False
+        self._language_voice_prefs: dict[str, str] = self._load_voice_prefs()
         self._diagnostics_log: deque[dict[str, Any]] = deque(maxlen=50)
         self._response_latencies_ms: deque[float] = deque(maxlen=50)
         self._barge_in_latencies_ms: deque[float] = deque(maxlen=50)
@@ -244,6 +251,51 @@ class AivoVoice:
                 break
             self._audio_out_q.put((gen_id, clean[i : i + block]))
 
+    def _load_voice_prefs(self) -> dict[str, str]:
+        import json as _json
+
+        defaults = {
+            "en": "hi-IN-MadhurNeural",
+            "hi": "hi-IN-MadhurNeural",
+            "hinglish": "hi-IN-MadhurNeural",
+            "mr": "hi-IN-MadhurNeural",
+        }
+        if not VOICE_PREFS_PATH.exists():
+            return defaults
+        try:
+            data = _json.loads(VOICE_PREFS_PATH.read_text(encoding="utf-8"))
+            for k in defaults:
+                if data.get(k) in ALLOWED_FALLBACK_VOICES:
+                    defaults[k] = data[k]
+        except Exception:
+            pass
+        return defaults
+
+    def get_voice_preferences(self) -> dict[str, Any]:
+        return {"preferences": dict(self._language_voice_prefs), "allowed_voices": sorted(ALLOWED_FALLBACK_VOICES)}
+
+    def set_voice_preferences(self, updates: dict[str, str]) -> dict[str, Any]:
+        import json as _json
+
+        for lang, vid in updates.items():
+            if lang in self._language_voice_prefs and vid in ALLOWED_FALLBACK_VOICES:
+                self._language_voice_prefs[lang] = vid
+        VOICE_PREFS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        VOICE_PREFS_PATH.write_text(_json.dumps(self._language_voice_prefs, indent=2), encoding="utf-8")
+        return self.get_voice_preferences()
+
+    def _resolve_fallback_voice(self, language: Optional[str] = None) -> str:
+        lang_key = (language or self.language_hint or "hi").lower().strip()
+        if lang_key.startswith("en"):
+            key = "en"
+        elif lang_key.startswith("mr") or "marathi" in lang_key:
+            key = "mr"
+        elif "hinglish" in lang_key:
+            key = "hinglish"
+        else:
+            key = "hi"
+        return self._language_voice_prefs.get(key, "hi-IN-MadhurNeural")
+
     def set_voice(self, voice_id: str) -> dict[str, Any]:
         """Lock AIVO to one consistent Indian neural voice across all languages."""
         if voice_id not in SUPPORTED_INDIAN_VOICES:
@@ -346,10 +398,11 @@ class AivoVoice:
         self._enqueue_pcm(arr, gen_id)
         return True, ms
 
-    async def _stream_edge_madhur_fallback(self, text: str, gen_id: int, t0: float) -> tuple[bool, float]:
-        """Non-Piper multilingual fallback: hi-IN-MadhurNeural with clean single-pass decode & natural rate/pitch."""
+    async def _stream_edge_madhur_fallback(self, text: str, gen_id: int, t0: float, language: Optional[str] = None) -> tuple[bool, float]:
+        """Non-Piper multilingual fallback using user-selected per-language voice at natural rate/pitch."""
         import edge_tts
 
+        selected_voice = self._resolve_fallback_voice(language)
         last_exc: Optional[Exception] = None
         for attempt in range(2):
             mp3_buf = bytearray()
@@ -357,7 +410,7 @@ class AivoVoice:
                 # Single-pass PyAV MP3 decode avoids mid-frame boundary clicks/crackling
                 t_dec = time.perf_counter()
                 first_mp3_ms: Optional[float] = None
-                comm = edge_tts.Communicate(text, "hi-IN-MadhurNeural", rate="+0%", pitch="+0Hz")
+                comm = edge_tts.Communicate(text, selected_voice, rate="+0%", pitch="+0Hz")
                 async for ch in comm.stream():
                     if gen_id != self._generation_id or self._barge_in_event.is_set():
                         return False, 0.0
@@ -374,12 +427,12 @@ class AivoVoice:
                 if len(pcm) == 0:
                     raise RuntimeError("MP3 decode returned empty PCM")
                 ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                self._active_tts_provider = "edge-tts/hi-IN-MadhurNeural"
+                self._active_tts_provider = f"edge-tts/{selected_voice}"
                 self._last_tts_latency_ms = ms
                 self._response_latencies_ms.append(ms)
                 self.record_diagnostic(
                     "TTS_EDGE",
-                    f"first_mp3={first_mp3_ms}ms synth={synth_ms}ms decode={decode_ms}ms total={ms}ms",
+                    f"voice={selected_voice} first_mp3={first_mp3_ms}ms synth={synth_ms}ms decode={decode_ms}ms total={ms}ms",
                     ms,
                 )
                 self._enqueue_pcm(pcm, gen_id)
@@ -393,8 +446,8 @@ class AivoVoice:
             raise last_exc
         return False, 0.0
 
-    async def _stream_sentence_to_pcm(self, text: str, gen_id: int, t0: float) -> tuple[bool, float]:
-        """Primary: Gemini Live 1 (Charon) with cooldown -> Groq Orpheus (EN) -> edge-tts MadhurNeural (multilingual)."""
+    async def _stream_sentence_to_pcm(self, text: str, gen_id: int, t0: float, language: Optional[str] = None) -> tuple[bool, float]:
+        """Primary: Gemini Live 1 (Charon) with cooldown -> Groq Orpheus (EN if authorized) -> user-selected Edge voice."""
         now = time.time()
         if now >= self._gemini_cooldown_until:
             try:
@@ -421,8 +474,8 @@ class AivoVoice:
                     self._groq_orpheus_cooldown_until = time.time() + 300.0
                 self.record_diagnostic("TTS_FALLBACK", f"Groq Orpheus skipped ({msg[:60]}) -> hi-IN-MadhurNeural")
 
-        # Fallback 2: Verified non-Piper multilingual Indian male (edge-tts hi-IN-MadhurNeural)
-        return await self._stream_edge_madhur_fallback(text, gen_id, t0)
+        # Fallback 2: User-selected verified non-Piper fallback voice
+        return await self._stream_edge_madhur_fallback(text, gen_id, t0, language=language)
 
     def _decode_mp3_bytes(self, data: bytes) -> np.ndarray:
         import av
@@ -485,12 +538,12 @@ class AivoVoice:
                 self._emit_state_threadsafe({"type": "voice_state", "speaking": True, "tts_level": 0.4})
                 # Send short replies in ONE single Gemini Live session to save quota & eliminate extra handshakes
                 if self._active_voice_name.startswith("gemini-live:"):
-                    await self._stream_sentence_to_pcm(cleaned, gen_id, t0)
+                    await self._stream_sentence_to_pcm(cleaned, gen_id, t0, language=language)
                 else:
                     for sentence in _split_sentences(cleaned):
                         if gen_id != self._generation_id or self._barge_in_event.is_set():
                             break
-                        await self._stream_sentence_to_pcm(sentence, gen_id, t0)
+                        await self._stream_sentence_to_pcm(sentence, gen_id, t0, language=language)
             except asyncio.CancelledError:
                 return
             except Exception as exc:

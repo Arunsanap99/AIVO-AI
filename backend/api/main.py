@@ -8,7 +8,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from backend.config import settings
@@ -19,7 +19,7 @@ from backend.database.db import db
 from backend.engines.aivo_operator.operator import aivo_operator
 from backend.engines.aivo_vision.vision import aivo_vision
 from backend.engines.aivo_voice.livekit_bridge import livekit_bridge
-from backend.engines.aivo_voice.voice import SUPPORTED_INDIAN_VOICES, aivo_voice
+from backend.engines.aivo_voice.voice import SUPPORTED_INDIAN_VOICES, VOICE_SAMPLES_DIR, aivo_voice
 from backend.engines.browser.browser_engine import browser_engine
 from backend.engines.cognitive.planner import decompose_objective
 from backend.engines.connect.remote import aivo_connect
@@ -349,6 +349,36 @@ async def voice_list_voices() -> dict[str, Any]:
 @app.post("/api/voice/select/{voice_id}")
 async def voice_select_voice(voice_id: str) -> dict[str, Any]:
     return aivo_voice.set_voice(voice_id)
+
+
+@app.get("/api/voice/samples")
+async def voice_list_samples() -> list[dict[str, Any]]:
+    if not VOICE_SAMPLES_DIR.exists():
+        return []
+    return [
+        {"filename": p.name, "size_bytes": p.stat().st_size, "url": f"/api/voice/samples/{p.name}"}
+        for p in sorted(VOICE_SAMPLES_DIR.glob("*.mp3"))
+    ]
+
+
+@app.get("/api/voice/samples/{filename}")
+async def voice_get_sample(filename: str):
+    if "/" in filename or "\\" in filename or ".." in filename or not filename.endswith(".mp3"):
+        raise HTTPException(status_code=400, detail="Invalid sample filename")
+    path = (VOICE_SAMPLES_DIR / filename).resolve()
+    if not path.exists() or path.parent != VOICE_SAMPLES_DIR.resolve():
+        raise HTTPException(status_code=404, detail="Sample not found")
+    return FileResponse(str(path), media_type="audio/mpeg")
+
+
+@app.get("/api/voice/preferences")
+async def voice_get_preferences() -> dict[str, Any]:
+    return aivo_voice.get_voice_preferences()
+
+
+@app.post("/api/voice/preferences")
+async def voice_set_preferences(payload: dict[str, str]) -> dict[str, Any]:
+    return aivo_voice.set_voice_preferences(payload)
 
 
 @app.post("/api/voice/livekit/test")

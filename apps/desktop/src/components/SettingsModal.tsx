@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { X, Volume2, Mic, KeyRound, Activity, History, Trash2, CheckCircle2, XCircle, Send, Speaker } from 'lucide-react'
 
 const API_BASE = 'http://127.0.0.1:8765'
@@ -44,6 +44,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [providerTestResult, setProviderTestResult] = useState<Record<string, string>>({})
   const [cleanupMsg, setCleanupMsg] = useState('')
   const [pipelineDiag, setPipelineDiag] = useState<Array<{ ts: number; stage: string; detail: string; latency_ms?: number }>>([])
+  const [samples, setSamples] = useState<Array<{ filename: string; url: string }>>([])
+  const [voicePrefs, setVoicePrefs] = useState<Record<string, string>>({
+    en: 'hi-IN-MadhurNeural',
+    hi: 'hi-IN-MadhurNeural',
+    hinglish: 'hi-IN-MadhurNeural',
+    mr: 'hi-IN-MadhurNeural',
+  })
+  const [prefsMsg, setPrefsMsg] = useState('')
+
+  useEffect(() => {
+    if (!open) return
+    fetch(`${API_BASE}/api/voice/samples`).then((r) => (r.ok ? r.json() : [])).then(setSamples).catch(() => {})
+    fetch(`${API_BASE}/api/voice/preferences`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.preferences) setVoicePrefs(d.preferences)
+      })
+      .catch(() => {})
+  }, [open])
+
+  const saveVoicePref = async (lang: string, voiceId: string) => {
+    const next = { ...voicePrefs, [lang]: voiceId }
+    setVoicePrefs(next)
+    setPrefsMsg('Saving...')
+    const res = await fetch(`${API_BASE}/api/voice/preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ [lang]: voiceId }),
+    })
+    setPrefsMsg(res.ok ? `Saved ${lang} -> ${voiceId}` : 'Failed to save')
+  }
 
   if (!open) return null
 
@@ -265,6 +296,40 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <option value="hi">Hindi / Hinglish</option>
                   <option value="mr">Marathi</option>
                 </select>
+              </div>
+
+              {/* A/B Voice Samples & Per-Language Fallback Preferences */}
+              <div className="p-4 rounded-xl bg-white/5 border border-white/10 space-y-3">
+                <div className="flex items-center justify-between">
+                  <p className="text-xs font-medium">A/B Voice Comparison &amp; Per-Language Fallback</p>
+                  {prefsMsg && <span className="text-[11px] text-[#00D6A0]">{prefsMsg}</span>}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {(['en', 'hi', 'hinglish', 'mr'] as const).map((lang) => (
+                    <label key={lang} className="flex items-center justify-between gap-2 text-xs text-zinc-300">
+                      <span className="uppercase text-[10px] text-zinc-400">{lang}</span>
+                      <select
+                        value={voicePrefs[lang] || 'hi-IN-MadhurNeural'}
+                        onChange={(e) => saveVoicePref(lang, e.target.value)}
+                        className="bg-[#080B10] border border-white/15 rounded-lg px-2 py-1 text-[11px]"
+                      >
+                        <option value="hi-IN-MadhurNeural">hi-IN-MadhurNeural</option>
+                        <option value="en-IN-PrabhatNeural">en-IN-PrabhatNeural</option>
+                        <option value="mr-IN-ManoharNeural">mr-IN-ManoharNeural</option>
+                      </select>
+                    </label>
+                  ))}
+                </div>
+                {samples.length > 0 && (
+                  <div className="space-y-1.5 pt-1">
+                    {samples.map((s) => (
+                      <div key={s.filename} className="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+                        <span className="truncate max-w-[180px]">{s.filename}</span>
+                        <audio controls preload="none" src={`${API_BASE}${s.url}`} className="h-7 max-w-[260px]" />
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           )}
