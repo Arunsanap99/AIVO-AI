@@ -161,17 +161,23 @@ export default function App() {
   }, [fetchSnapshot])
 
   const toggleListening = async () => {
-    const endpoint = listening ? '/api/voice/listen/stop' : '/api/voice/listen/start'
-    const res = await fetch(`${API_BASE}${endpoint}`, { method: 'POST' })
-    const data = await res.json()
-    if (data.status === 'error') {
+    try {
+      const endpoint = listening ? '/api/voice/listen/stop' : '/api/voice/listen/start'
+      const res = await fetch(`${API_BASE}${endpoint}`, { method: 'POST' })
+      const data = await res.json()
+      if (data.status === 'error') {
+        setOrbState('error')
+        setStatusText(data.error || 'Microphone unavailable')
+      } else {
+        const next = !listening
+        setListening(next)
+        setOrbState(next ? 'listening' : 'muted')
+        setStatusText(next ? 'Listening...' : 'Muted')
+      }
+    } catch {
+      setOnline(false)
       setOrbState('error')
-      setStatusText(data.error || 'Microphone unavailable')
-    } else {
-      const next = !listening
-      setListening(next)
-      setOrbState(next ? 'listening' : 'muted')
-      setStatusText(next ? 'Listening...' : 'Muted')
+      setStatusText('Core offline — retrying...')
     }
   }
 

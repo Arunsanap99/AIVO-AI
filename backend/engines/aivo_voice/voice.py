@@ -360,10 +360,14 @@ class AivoVoice:
             t0 = time.perf_counter()
             try:
                 self._emit_state_threadsafe({"type": "voice_state", "speaking": True, "tts_level": 0.4})
-                for sentence in _split_sentences(cleaned):
-                    if gen_id != self._generation_id or self._barge_in_event.is_set():
-                        break
-                    await self._stream_sentence_to_pcm(sentence, gen_id, t0)
+                # Send short replies in ONE single Gemini Live session to save quota & eliminate extra handshakes
+                if self._active_voice_name.startswith("gemini-live:"):
+                    await self._stream_sentence_to_pcm(cleaned, gen_id, t0)
+                else:
+                    for sentence in _split_sentences(cleaned):
+                        if gen_id != self._generation_id or self._barge_in_event.is_set():
+                            break
+                        await self._stream_sentence_to_pcm(sentence, gen_id, t0)
             except asyncio.CancelledError:
                 return
             except Exception as exc:
