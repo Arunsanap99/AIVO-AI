@@ -1,25 +1,25 @@
 # AIVO AI — Persistent Development State
 
-**Last Verified Checkpoint:** advancing from `4cda551` (Phase G.2 **PASS**)  
+**Last Verified Checkpoint:** advancing from `f336bdb` (Phase G.3 **PASS**)  
 **Hardware:** HP Victus 15-fa1xxx | i5-12450H | 16 GB RAM | NVIDIA RTX 2050 (4 GB VRAM)  
-**Storage:** `C:` **0.61 GB free (CRITICAL — writes blocked, Phase 15 packaging deferred)** | `D:` **169.89 GB free**
+**Storage:** `C:` **0.62 GB free (CRITICAL — writes blocked, Phase 15 packaging deferred)** | `D:` **169.88 GB free**
 
-## Phase G.2 Real Windows Desktop Control — **PASS (`overall_pass: true`)**
-- **Task ID:** `dt_60794c08` | **Total Time:** **`12,298.93 ms` (12.30 s)**
-- **Implemented Modules (`backend/engines/desktop/`):**
-  - `policy.py`: Low/Medium/High risk classification, UAC/credential `never_auto_approve` guard, workspace-boundary + `C:` guard, Win32 DPI scaling (`GetDpiForSystem`), redacted audit trail.
-  - `controller.py`: Unified observation (UIA + DPI + screenshot + non-clickable OCR fallback), foreground-window verification & bounded recovery, `move_window()`, emergency stop, SQLite `desktop_tasks` persistence with non-replay resume.
-- **Live Notepad Acceptance Evidence (`scripts/run_phase_g2_challenge.py`):**
-  - Open Notepad: **1,231.20 ms** (`launched`)
-  - UIA Observation: **2,170.87 ms** (`22` controls, `9` windows, `dpi_scale: 1.0`)
-  - Move-window recovery & focus verification: **284.44 ms** (`window_moved: true`, `status: verified`, `attempts: 1`)
-  - Real UI typing: **1,501.58 ms** (`49` chars)
-  - Real Save Dialog (`Ctrl+S`): **3,095.37 ms**
-  - Disk verify: `exists: true`, `content_exact_match: true`, `size_bytes: 49`
-  - Close & reopen verify: `window_matched_filename: true` (`phase_g2_note_1798279554.txt - Notepad`)
-  - Screenshots: `D:\AVIO AI\.cache\desktop_qa\g2_01_opened.png`, `g2_02_typed.png`, `g2_03_reopened.png`
+## Phase G.3 Multi-Agent Workforce & Supervisor — **PASS (`overall_pass: true`)**
+- **Run ID:** `sup_cba7be95` | **Total Time:** **`18,144.99 ms` (18.14 s)** | **Sum Task Time:** **`20,012.18 ms`** (**`1.1x` parallel speedup**)
+- **Implemented Modules (`backend/engines/workforce/`):**
+  - `g3_models.py`: Validated `AgentMessage`, `AgentResult`, `SubTask`, Kahn's topological cycle/missing-dep/duplicate-ID validator (`validate_task_graph()`), recursive secret redaction, `reviewer_verify_deliverable()`.
+  - `g3_supervisor.py`: `G3SupervisorEngine` with dependency-aware concurrent scheduling, exclusive resource locks (`desktop_ui`), configurable concurrency semaphore, timeouts, exponential backoff retries, approval gating, emergency stop, and SQLite `supervisor_runs` persistence with non-replay resume.
+- **Live 6-Node Multi-Agent Evidence (`scripts/run_phase_g3_challenge.py`):**
+  - `research_spec` (Research): `1,934.06 ms` — discovered 8 real tools & disk headroom.
+  - `build_app` (Developer): `9,413.42 ms` — generated `12,319`-byte responsive Task App via `gemini-3.5-flash-lite`.
+  - `verify_browser` (Tester): `5,651.70 ms` — **`qa_score: 100`, `defects: []`, `crud_ok: true`, `persisted: true`**, 3 screenshots.
+  - `flaky_audit` (Tester — controlled failure): failed attempt 1 → **recovered on attempt 2 (`retries: 1`)**.
+  - `review_deliverables` (Reviewer): `0.98 ms` — independently verified artifacts & generated `g3_verified_report_1798279894.txt` (319 bytes).
+  - `open_report_desktop` (Desktop Operator, `desktop_ui` lock): `3,011.95 ms` — opened & verified real Windows Notepad (`focus_ms: 908.83 ms`), screenshot `D:\AVIO AI\.cache\desktop_qa\g3_report_notepad.png`.
+  - Structured messages exchanged: `13`.
 
 ## Previously Verified Milestones
+- **Phase G.2 Real Windows Desktop Control (`f336bdb`):** **`overall_pass: true`** (`12.30 s`).
 - **Phase G.1 Full-Stack Autonomous Challenge (`4cda551`):** **`overall_pass: true`** (`81.87 s`, `api: 12/12`, `qa: 100 → 0 → 100`, `browser_e2e: 9/9`).
 - **Phase F Task App Challenge (`f4431c1`):** **`overall_pass: true`** (`32.94 s`).
 - **Live E2E Acceptance (`b018326`):** **8/8 PASS**.

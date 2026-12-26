@@ -30,6 +30,7 @@ from backend.engines.memory.memory_engine import memory_engine
 from backend.engines.productivity import documents as doc_engine
 from backend.engines.system_control import native as sys_native
 from backend.engines.visual_qa.qa_engine import inspect_page_visual_qa
+from backend.engines.workforce.g3_supervisor import g3_supervisor
 from backend.engines.workforce.skill_factory import skill_proactive_engine
 from backend.engines.workforce.supervisor import workforce_supervisor
 from backend.security.credentials import delete_api_key, get_configured_providers, store_api_key
@@ -433,6 +434,24 @@ async def memory_reflections(limit: int = 20) -> list[dict[str, Any]]:
 @app.get("/api/workforce/status")
 async def workforce_status() -> dict[str, Any]:
     return workforce_supervisor.get_status()
+
+
+@app.get("/api/workforce/runs")
+async def workforce_runs(limit: int = 20) -> list[dict[str, Any]]:
+    return await g3_supervisor.list_runs(limit=limit)
+
+
+@app.get("/api/workforce/runs/{run_id}")
+async def workforce_run_detail(run_id: str) -> dict[str, Any]:
+    run = await g3_supervisor.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Supervisor run not found")
+    return run
+
+
+@app.post("/api/workforce/emergency-stop")
+async def workforce_emergency_stop() -> dict[str, Any]:
+    return g3_supervisor.trigger_emergency_stop()
 
 
 # --- Phase 14: Aivo Connect ---
