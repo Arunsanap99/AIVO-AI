@@ -103,6 +103,13 @@ class AivoVoice:
         self._diagnostics_log: deque[dict[str, Any]] = deque(maxlen=50)
         self._response_latencies_ms: deque[float] = deque(maxlen=50)
         self._barge_in_latencies_ms: deque[float] = deque(maxlen=50)
+        guardian.register_unload_callback(self.unload_models)
+
+    def unload_models(self) -> None:
+        """Free cached local STT model from RAM (invoked automatically during Smart Sleep)."""
+        if self._whisper_model is not None:
+            self._whisper_model = None
+            self.record_diagnostic("SLEEP", "Unloaded local faster-whisper model from RAM")
 
     def configure_tools(self, declarations: list[dict[str, Any]], executor: ToolExecutorCallback) -> None:
         self._tool_declarations = declarations

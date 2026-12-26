@@ -1,4 +1,4 @@
-"""Aivo Memory, Learning, Workflow Replay & Self-Improvement Engine."""
+"""Aivo Memory (Hardened): Project Scoping, Knowledge Edges, Experience Learning & User-Controlled Management."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 import math
 import re
 import time
-from typing import Any
+from typing import Any, Optional
 
 from backend.database.db import db
 
@@ -29,7 +29,7 @@ def _cosine_counter(a: Counter[str], b: Counter[str]) -> float:
 
 
 class MemoryEngine:
-    """Zero-VRAM SQLite memory store with lexical-cosine recall, workflow replay, and self-critique."""
+    """SQLite-backed project memory, knowledge graph relationships, experience stats, and user forget controls."""
 
     async def ensure_tables(self) -> None:
         await db.execute(
@@ -37,8 +37,32 @@ class MemoryEngine:
             CREATE TABLE IF NOT EXISTS aivo_memories (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 category TEXT NOT NULL,
+                project TEXT DEFAULT 'global',
                 content TEXT NOT NULL,
                 tags TEXT DEFAULT '',
+                use_count INTEGER DEFAULT 0,
+                success_count INTEGER DEFAULT 0,
+                created_at REAL NOT NULL
+            )
+            """
+        )
+        # Lightweight forward migration for existing DBs created before Phase 14 hardening
+        cols = {r["name"] for r in await db.fetch_all("PRAGMA table_info(aivo_memories)")}
+        for col, ddl in (
+            ("project", "ALTER TABLE aivo_memories ADD COLUMN project TEXT DEFAULT 'global'"),
+            ("use_count", "ALTER TABLE aivo_memories ADD COLUMN use_count INTEGER DEFAULT 0"),
+            ("success_count", "ALTER TABLE aivo_memories ADD COLUMN success_count INTEGER DEFAULT 0"),
+        ):
+            if col not in cols:
+                await db.execute(ddl)
+
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS aivo_memory_edges (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                src_id INTEGER NOT NULL,
+                relation TEXT NOT NULL,
+                dst_id INTEGER NOT NULL,
                 created_at REAL NOT NULL
             )
             """
@@ -65,27 +89,83 @@ class MemoryEngine:
             """
         )
 
-    async def remember(self, content: str, category: str = "fact", tags: str = "") -> dict[str, Any]:
+    async def remember(
+        self,
+        content: str,
+        category: str = "fact",
+        tags: str = "",
+        project: str = "global",
+    ) -> dict[str, Any]:
         await self.ensure_tables()
         ts = time.time()
         await db.execute(
-            "INSERT INTO aivo_memories (category, content, tags, created_at) VALUES (?, ?, ?, ?)",
-            (category, content.strip(), tags.strip(), ts),
+            "INSERT INTO aivo_memories (category, project, content, tags, created_at) VALUES (?, ?, ?, ?, ?)",
+            (category, project.strip().lower() or "global", content.strip(), tags.strip(), ts),
         )
-        return {"status": "stored", "category": category, "content": content.strip()}
+        row = await db.fetch_one("SELECT last_insert_rowid() AS id")
+        mem_id = int(row["id"]) if row else 0
+        return {"status": "stored", "id": mem_id, "category": category, "project": project, "content": content.strip()}
 
-    async def recall(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
+    async def link_memories(self, src_id: int, relation: str, dst_id: int) -> dict[str, Any]:
         await self.ensure_tables()
-        rows = await db.fetch_all("SELECT id, category, content, tags, created_at FROM aivo_memories ORDER BY id DESC LIMIT 250")
+        await db.execute(
+            "INSERT INTO aivo_memory_edges (src_id, relation, dst_id, created_at) VALUES (?, ?, ?, ?)",
+            (src_id, relation.strip().lower(), dst_id, time.time()),
+        )
+        return {"status": "linked", "src_id": src_id, "relation": relation, "dst_id": dst_id}
+
+    async def get_related(self, memory_id: int) -> list[dict[str, Any]]:
+        await self.ensure_tables()
+        return await db.fetch_all(
+            """
+            SELECT e.relation, m.id, m.category, m.project, m.content
+            FROM aivo_memory_edges e
+            JOIN aivo_memories m ON m.id = e.dst_id
+            WHERE e.src_id = ?
+            """,
+            (memory_id,),
+        )
+
+    async def recall(self, query: str, limit: int = 5, project: Optional[str] = None) -> list[dict[str, Any]]:
+        await self.ensure_tables()
+        if project:
+            rows = await db.fetch_all(
+                "SELECT id, category, project, content, tags, use_count, success_count, created_at FROM aivo_memories WHERE project = ? OR project = 'global' ORDER BY id DESC LIMIT 300",
+                (project.strip().lower(),),
+            )
+        else:
+            rows = await db.fetch_all(
+                "SELECT id, category, project, content, tags, use_count, success_count, created_at FROM aivo_memories ORDER BY id DESC LIMIT 300"
+            )
         q_vec = Counter(_tokenize(query))
         scored: list[tuple[float, dict[str, Any]]] = []
         for r in rows:
-            doc_vec = Counter(_tokenize(f"{r['content']} {r['tags']} {r['category']}"))
+            doc_vec = Counter(_tokenize(f"{r['content']} {r['tags']} {r['category']} {r['project']}"))
             sim = _cosine_counter(q_vec, doc_vec)
             if sim > 0.0:
-                scored.append((round(sim, 4), r))
+                # Subtle boost for proven successful experiences
+                exp_boost = min(0.15, (r.get("success_count") or 0) * 0.02)
+                scored.append((round(sim + exp_boost, 4), r))
         scored.sort(key=lambda x: x[0], reverse=True)
         return [{"score": s, **r} for s, r in scored[:limit]]
+
+    async def record_experience_outcome(self, memory_id: int, succeeded: bool) -> dict[str, Any]:
+        await self.ensure_tables()
+        if succeeded:
+            await db.execute(
+                "UPDATE aivo_memories SET use_count = use_count + 1, success_count = success_count + 1 WHERE id = ?",
+                (memory_id,),
+            )
+        else:
+            await db.execute("UPDATE aivo_memories SET use_count = use_count + 1 WHERE id = ?", (memory_id,))
+        return {"status": "updated", "id": memory_id, "succeeded": succeeded}
+
+    async def forget_memory(self, memory_id: int) -> dict[str, Any]:
+        """User-controlled deletion of a stored memory and its graph edges."""
+        await self.ensure_tables()
+        await db.execute("DELETE FROM aivo_memory_edges WHERE src_id = ? OR dst_id = ?", (memory_id, memory_id))
+        await db.execute("DELETE FROM aivo_memories WHERE id = ?", (memory_id,))
+        return {"status": "deleted", "id": memory_id}
 
     async def save_workflow(self, name: str, steps: list[dict[str, Any]]) -> dict[str, Any]:
         await self.ensure_tables()

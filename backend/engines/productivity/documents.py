@@ -1,4 +1,4 @@
-"""Professional Productivity, Local Document Discovery, OCR Validation & Autonomous Form Filling."""
+"""Productivity, Intelligent Document Classification, Cross-Document Validation & Autonomous Form Filling."""
 
 from __future__ import annotations
 
@@ -10,9 +10,36 @@ from backend.engines.browser.browser_engine import browser_engine
 
 SUPPORTED_DOC_EXTS = {".pdf", ".docx", ".xlsx", ".pptx", ".txt", ".csv", ".png", ".jpg", ".jpeg"}
 
+_CLASSIFICATION_RULES: dict[str, tuple[str, ...]] = {
+    "resume": ("experience", "education", "skills", "curriculum vitae", "resume"),
+    "invoice": ("invoice", "subtotal", "tax", "amount due", "bill to", "gst"),
+    "id_card": ("date of birth", "dob", "passport", "aadhaar", "pan", "identity", "license"),
+    "bank_statement": ("account number", "ifsc", "balance", "statement period", "debit", "credit"),
+    "contract": ("agreement", "terms and conditions", "party", "signature", "effective date"),
+    "certificate": ("certificate", "awarded to", "completion", "certifies that"),
+}
+
+
+def classify_document(text: str) -> dict[str, Any]:
+    """Classify document type from extracted text using keyword-density scoring."""
+    lower = text.lower()
+    scores: dict[str, int] = {}
+    for doc_type, keywords in _CLASSIFICATION_RULES.items():
+        hits = sum(1 for kw in keywords if kw in lower)
+        if hits > 0:
+            scores[doc_type] = hits
+    if not scores:
+        return {"doc_type": "general", "confidence": 0.25, "scores": {}}
+    best_type = max(scores, key=lambda k: scores[k])
+    total_hits = sum(scores.values())
+    return {
+        "doc_type": best_type,
+        "confidence": round(min(1.0, scores[best_type] / max(2, total_hits)), 2),
+        "scores": scores,
+    }
+
 
 def discover_local_documents(root_dir: str, query: str = "", limit: int = 25) -> list[dict[str, Any]]:
-    """Discover local documents by extension and optional filename query."""
     base = Path(root_dir)
     if not base.exists() or not base.is_dir():
         return []
@@ -21,9 +48,7 @@ def discover_local_documents(root_dir: str, query: str = "", limit: int = 25) ->
     for path in base.rglob("*"):
         if len(results) >= limit:
             break
-        if not path.is_file():
-            continue
-        if path.suffix.lower() not in SUPPORTED_DOC_EXTS:
+        if not path.is_file() or path.suffix.lower() not in SUPPORTED_DOC_EXTS:
             continue
         if q and q not in path.name.lower():
             continue
@@ -44,20 +69,20 @@ def discover_local_documents(root_dir: str, query: str = "", limit: int = 25) ->
 
 
 def extract_document_text(file_path: str) -> dict[str, Any]:
-    """Extract text from txt/csv/docx/xlsx/pptx or OCR images (local Tesseract)."""
     p = Path(file_path)
     if not p.exists():
         return {"status": "error", "error": f"File not found: {file_path}"}
     ext = p.suffix.lower()
     try:
         if ext in (".txt", ".csv"):
-            return {"status": "ok", "path": str(p), "ext": ext, "text": p.read_text(encoding="utf-8", errors="replace")}
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            return {"status": "ok", "path": str(p), "ext": ext, "text": txt, "classification": classify_document(txt)}
         if ext == ".docx":
             from docx import Document
 
             doc = Document(str(p))
-            text = "\n".join(par.text for par in doc.paragraphs if par.text.strip())
-            return {"status": "ok", "path": str(p), "ext": ext, "text": text}
+            txt = "\n".join(par.text for par in doc.paragraphs if par.text.strip())
+            return {"status": "ok", "path": str(p), "ext": ext, "text": txt, "classification": classify_document(txt)}
         if ext == ".xlsx":
             from openpyxl import load_workbook
 
@@ -68,7 +93,8 @@ def extract_document_text(file_path: str) -> dict[str, Any]:
                 for row in ws.iter_rows(values_only=True):
                     if any(v is not None for v in row):
                         lines.append(" | ".join("" if v is None else str(v) for v in row))
-            return {"status": "ok", "path": str(p), "ext": ext, "text": "\n".join(lines)}
+            txt = "\n".join(lines)
+            return {"status": "ok", "path": str(p), "ext": ext, "text": txt, "classification": classify_document(txt)}
         if ext == ".pptx":
             from pptx import Presentation
 
@@ -78,24 +104,31 @@ def extract_document_text(file_path: str) -> dict[str, Any]:
                 for shape in slide.shapes:
                     if hasattr(shape, "text") and shape.text.strip():
                         chunks.append(f"[Slide {idx}] {shape.text.strip()}")
-            return {"status": "ok", "path": str(p), "ext": ext, "text": "\n".join(chunks)}
+            txt = "\n".join(chunks)
+            return {"status": "ok", "path": str(p), "ext": ext, "text": txt, "classification": classify_document(txt)}
         if ext in (".png", ".jpg", ".jpeg"):
             from PIL import Image
             import pytesseract
 
-            img = Image.open(str(p))
-            text = pytesseract.image_to_string(img)
-            return {"status": "ok", "path": str(p), "ext": ext, "text": text.strip()}
+            txt = pytesseract.image_to_string(Image.open(str(p))).strip()
+            return {"status": "ok", "path": str(p), "ext": ext, "text": txt, "classification": classify_document(txt)}
+        if ext == ".pdf":
+            return {
+                "status": "missing_dependency",
+                "path": str(p),
+                "ext": ext,
+                "error": "Install pdfplumber or pypdf on D: to parse native PDF text.",
+                "text": "",
+            }
         return {"status": "unsupported", "path": str(p), "ext": ext, "text": ""}
     except Exception as exc:
         return {"status": "error", "path": str(p), "error": str(exc)}
 
 
 def validate_document_fields(text: str, required_patterns: Optional[list[str]] = None) -> dict[str, Any]:
-    """Validate common structured fields (email, phone, date, missing required fields)."""
-    emails = re.findall(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", text)
-    phones = re.findall(r"\b(?:\+?\d{1,3}[-\s]?)?\d{10}\b", text)
-    dates = re.findall(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b", text)
+    emails = sorted(set(re.findall(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", text)))
+    phones = sorted(set(re.findall(r"\b(?:\+?\d{1,3}[-\s]?)?\d{10}\b", text)))
+    dates = sorted(set(re.findall(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b", text)))
     missing: list[str] = []
     if required_patterns:
         for req in required_patterns:
@@ -110,8 +143,34 @@ def validate_document_fields(text: str, required_patterns: Optional[list[str]] =
     }
 
 
+def cross_validate_documents(documents: list[dict[str, str]]) -> dict[str, Any]:
+    """Cross-check extracted email/phone consistency across multiple documents."""
+    all_emails: dict[str, list[str]] = {}
+    all_phones: dict[str, list[str]] = {}
+    for doc in documents:
+        name = doc.get("name", "unnamed")
+        val = validate_document_fields(doc.get("text", ""))
+        for e in val["emails"]:
+            all_emails.setdefault(e.lower(), []).append(name)
+        for p in val["phones"]:
+            norm = re.sub(r"\D", "", p)[-10:]
+            all_phones.setdefault(norm, []).append(name)
+
+    conflicts: list[dict[str, Any]] = []
+    if len(all_emails) > 1:
+        conflicts.append({"field": "email", "values": all_emails})
+    if len(all_phones) > 1:
+        conflicts.append({"field": "phone", "values": all_phones})
+
+    return {
+        "consistent": len(conflicts) == 0,
+        "conflicts": conflicts,
+        "emails_found": sorted(all_emails.keys()),
+        "phones_found": sorted(all_phones.keys()),
+    }
+
+
 def create_docx_report(output_path: str, title: str, sections: list[tuple[str, str]]) -> dict[str, Any]:
-    """Generate a real formatted .docx report."""
     from docx import Document
 
     out = Path(output_path)
@@ -126,7 +185,6 @@ def create_docx_report(output_path: str, title: str, sections: list[tuple[str, s
 
 
 def create_xlsx_workbook(output_path: str, sheet_name: str, headers: list[str], rows: list[list[Any]]) -> dict[str, Any]:
-    """Generate a real .xlsx workbook with optional Excel formulas."""
     from openpyxl import Workbook
 
     out = Path(output_path)
@@ -142,7 +200,6 @@ def create_xlsx_workbook(output_path: str, sheet_name: str, headers: list[str], 
 
 
 def create_pptx_deck(output_path: str, title: str, slides: list[tuple[str, str]]) -> dict[str, Any]:
-    """Generate a real .pptx presentation deck."""
     from pptx import Presentation
 
     out = Path(output_path)
@@ -160,12 +217,25 @@ def create_pptx_deck(output_path: str, title: str, slides: list[tuple[str, str]]
 
 async def fill_web_form_with_approval(
     field_values: dict[str, str],
+    required_fields: Optional[list[str]] = None,
+    file_uploads: Optional[dict[str, str]] = None,
     submit_selector: Optional[str] = None,
     approved: bool = False,
 ) -> dict[str, Any]:
-    """Autonomous browser form filling with explicit approval gate before final submission."""
+    """Autonomous form filling with missing-field detection, file uploads, and explicit submission gate."""
+    missing = [f for f in (required_fields or []) if not str(field_values.get(f, "")).strip()]
+    if missing:
+        return {
+            "status": "missing_required_information",
+            "missing_fields": missing,
+            "filled_fields": [],
+            "submitted": False,
+        }
+
     filled: list[str] = []
+    uploaded: list[str] = []
     errors: list[dict[str, str]] = []
+
     for selector, value in field_values.items():
         res = await browser_engine.fill(selector, value, press_enter=False)
         if isinstance(res, dict) and res.get("status") == "error":
@@ -173,22 +243,40 @@ async def fill_web_form_with_approval(
         else:
             filled.append(selector)
 
+    if file_uploads:
+        page = getattr(browser_engine, "_page", None)
+        for selector, file_path in file_uploads.items():
+            if not Path(file_path).exists():
+                errors.append({"selector": selector, "error": f"Upload file missing: {file_path}"})
+                continue
+            if page is None:
+                errors.append({"selector": selector, "error": "Browser page not active"})
+                continue
+            try:
+                await page.locator(selector).first.set_input_files(file_path)
+                uploaded.append(selector)
+            except Exception as exc:
+                errors.append({"selector": selector, "error": str(exc)})
+
     if submit_selector and not approved:
         return {
             "status": "awaiting_submission_approval",
             "filled_fields": filled,
+            "uploaded_files": uploaded,
             "errors": errors,
             "submit_selector": submit_selector,
+            "submitted": False,
         }
 
     submitted = False
-    if submit_selector and approved:
+    if submit_selector and approved and not errors:
         sub_res = await browser_engine.click(submit_selector)
         submitted = not (isinstance(sub_res, dict) and sub_res.get("status") == "error")
 
     return {
         "status": "submitted" if submitted else "filled",
         "filled_fields": filled,
+        "uploaded_files": uploaded,
         "errors": errors,
         "submitted": submitted,
     }

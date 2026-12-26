@@ -1,33 +1,24 @@
-# AIVO AI — Project Status
+# AIVO AI — Project Status & Phase 14 Hardening Audit
 
 **Last Updated:** 2026-12-26  
-**Current Phase:** Phases 7.7–14 Core Modules Implemented & Verified
+**Disk Alert:** `C:` **0.54 GB free (CRITICAL — strictly protected)** | `D:` **170.32 GB free**
 
-## Completed & Verified (Automated)
-- [x] **Phase 7.7 Voice & LiveKit Verification:**
-  - LiveKit Cloud connected in **2546.96 ms**, published `aivo-mic` (16 kHz) and `aivo-tts` (24 kHz) tracks (`mic_published_frames: 1`, `tts_published_frames: 1`).
-  - Groq Whisper STT (`whisper-large-v3-turbo`) live verified (**1243.96 ms** round-trip).
-  - Real hardware barge-in (`scripts/test_real_barge_in.py`): `audible_started: true`, `hardware_barge_in_ms: 10.91`, `resumed_after_interrupt: false`, natural acknowledgments (`ruko`/`haan`/`nahi`), and Gemini fallback verified.
-- [x] **WebGL Orb State Synchronization (`App.tsx` + `orchestrator.py`):**
-  - Fixed `listening` state drift on WebSocket `voice_state` events.
-  - Fixed brief `idle` flicker while async TTS playback begins.
-  - Added smooth `interrupted` -> `listening`/`idle` recovery transition (1.1s pulse).
-  - Rebuilt React production bundle (`257.47 kB` JS, `79.32 kB` gzip).
-- [x] **Phase 7.8 — Voice Auth, Anti-Spoofing, Guardian Security & Smart Sleep:**
-  - `backend/security/voice_auth.py`: Zero-VRAM NumPy MFCC/spectral speaker enrollment, verification, and replay/anti-spoofing detection (`replay_hash_match`, `clipped_audio`, `bandlimited_speaker_proxy`, `flat_spectrum_noise`).
-  - `backend/security/guardian.py`: Owner-only command rejection, Windows Lock (`user32.LockWorkStation`), Smart Sleep screen-off low-power voice mode (`SC_MONITORPOWER`), and configurable auto-sleep timer.
-  - Wired into `AivoVoice._full_duplex_mic_loop` and exposed under `/api/security/*`.
-- [x] **Phase 10 — Productivity, Document Discovery & Form Filling:**
-  - `backend/engines/productivity/documents.py`: Local discovery, text/OCR extraction (`.txt`, `.csv`, `.docx`, `.xlsx`, `.pptx`, images), structured field validation, `.docx`/`.xlsx`/`.pptx` generation, and autonomous form filling with explicit approval gate before submit.
-- [x] **Phase 11 — Memory, Learning & Self-Improvement:**
-  - `backend/engines/memory/memory_engine.py`: SQLite-backed lexical-cosine memory recall, workflow demonstration save/load, and self-reflection log.
-- [x] **Phase 12 — Workforce Supervision & Self-Verification:**
-  - `backend/engines/workforce/supervisor.py`: External AI agent registry, heartbeat, deterministic output verification, and conditional triggers.
-- [x] **Phase 14 — Aivo Connect:**
-  - `backend/engines/connect/remote.py`: HMAC-signed companion pairing tokens and Wake-on-LAN magic packet sender.
+## Phase 14 Hardening Audit (Honest Production Readiness Matrix)
 
-## Remaining Manual / Blocked Verifications (Honest Status)
-- **Physical Microphone Live Conversations (English, Hindi, Hinglish, Marathi):** **BLOCKED** (requires human speaker).
-- **Physical Owner Voice Enrollment & Impostor/Replay Test:** **BLOCKED** (requires real human voices).
-- **Live Windows Lock / Screen-Off Power Cycling:** Tested with `dry_run=True` to avoid disrupting active session; manual check recommended.
-- **Biometric-Grade Neural ASV (ECAPA-TDNN / WeSpeaker ONNX):** Optional future upgrade; current implementation uses lightweight NumPy acoustic descriptors to stay at 0 MB VRAM and protect `C:` (0.81 GB free).
+| Module | Status | Hardened Capabilities Verified | Honest Remaining Gap (Not Claimed Prod-Ready Yet) |
+| :--- | :--- | :--- | :--- |
+| **AIVO Connect** | **HARDENED** | DPAPI-encrypted state, HMAC-SHA256, single-use nonce replay rejection, scopes (`read`/`command`/`admin`), device revocation, global secret rotation | Requires TLS/reverse-proxy when exposed outside LAN |
+| **VoiceLock** | **HARDENED (ONNX-ready)** | Windows DPAPI-encrypted voiceprint, **fail-closed** when un-enrolled/malformed, ONNX neural encoder plug-in slot (`models/voice_auth/*.onnx`), honest `biometric_grade` flag | Pretrained WeSpeaker / ECAPA-TDNN ONNX weights not yet downloaded |
+| **Anti-Spoofing** | **HARDENED (ONNX-ready)** | Replay SHA-256 fingerprint, clipping/bandlimit/flatness cues, ONNX neural hook (`models/antispoof/*.onnx`), honest `engine` reporting | Dedicated AASIST / RawNet2 ONNX weights not yet downloaded |
+| **Guardian Mode** | **HARDENED** | Protects voice + non-voice (`handle_user_input`/`submit_task`) paths, non-disclosing `"Unauthorized."` rejection, Windows Lock API, audit log | Live lock test pending manual check (`dry_run=True` verified) |
+| **Smart Sleep** | **HARDENED** | Monitor-off (`SC_MONITORPOWER`), auto-unloads `faster-whisper` from RAM, battery status (`psutil`), authenticated wake gate | Dedicated always-on `openwakeword` ONNX model not yet downloaded |
+| **Documents & Forms** | **UPGRADED** | Discovery, `.docx`/`.xlsx`/`.pptx`/OCR extraction, classification, cross-document email/phone conflict detection, Playwright upload + missing-field + approval-before-submit gate | Native `.pdf` text extraction awaits `pdfplumber`/`pypdf` install on `D:` |
+| **Memory** | **UPGRADED** | SQLite project scoping, knowledge edges (`aivo_memory_edges`), experience boost (`use_count`/`success_count`), user-controlled `forget_memory` | Dense vector embeddings (`FAISS`/ONNX) deferred to protect RAM & `C:` |
+| **Workforce Supervisor** | **UPGRADED** | Bounded-retry delegated execution, timeout, independent verifier callback, corrective feedback loop | Live multi-agent CLI spawning (Codex/Antigravity) not yet wired |
+| **Voice (Phase 7.7)** | **VERIFIED (Automated)** | LiveKit Cloud (`aivo-mic`/`aivo-tts`), Groq Whisper STT, `MadhurNeural` TTS, **10.91 ms** hardware barge-in | Physical microphone multilingual tests **PENDING** (human speaker) |
+
+## Remaining Manual / Blocked Items
+- Physical microphone live conversations (English, Hindi, Hinglish, Marathi) — **PENDING**
+- Physical owner voice enrollment & impostor/replay test — **PENDING**
+- Live Windows Lock / monitor-off cycle — **PENDING** (automated with `dry_run=True`)
+- Freeing space on `C:` (`0.54 GB` free) before any large dependency/Tauri/MSI installer builds — **RECOMMENDED**

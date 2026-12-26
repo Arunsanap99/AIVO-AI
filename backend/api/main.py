@@ -28,6 +28,7 @@ from backend.engines.system_control import native as sys_native
 from backend.engines.workforce.supervisor import workforce_supervisor
 from backend.security.credentials import delete_api_key, get_configured_providers, store_api_key
 from backend.security.guardian import guardian
+from backend.security.storage_guard import check_disk_space
 from backend.security.voice_auth import voice_auth
 
 logging.basicConfig(level=getattr(logging, settings.aivo_log_level.upper(), logging.INFO))
@@ -106,6 +107,11 @@ async def health() -> dict[str, Any]:
 @app.get("/api/system/metrics")
 async def system_metrics() -> dict[str, Any]:
     return sys_native.get_system_metrics()
+
+
+@app.get("/api/system/storage")
+async def system_storage() -> dict[str, Any]:
+    return check_disk_space()
 
 
 @app.get("/api/providers")
@@ -432,6 +438,16 @@ async def connect_status() -> dict[str, Any]:
 @app.post("/api/connect/pair")
 async def connect_pair(req: PairRequest) -> dict[str, Any]:
     return aivo_connect.issue_pairing_token(req.device_name, ttl_seconds=req.ttl_seconds)
+
+
+@app.post("/api/connect/revoke/{device_name}")
+async def connect_revoke(device_name: str) -> dict[str, Any]:
+    return aivo_connect.revoke_device(device_name)
+
+
+@app.post("/api/connect/rotate")
+async def connect_rotate() -> dict[str, Any]:
+    return aivo_connect.rotate_secret()
 
 
 @app.websocket("/ws/events")

@@ -15,6 +15,7 @@ from backend.database.db import db
 from backend.engines.aivo_operator.operator import _WINDOW_HANDLE_CACHE
 from backend.engines.aivo_voice.voice import aivo_voice
 from backend.engines.system_control import native as sys_native
+from backend.security.guardian import guardian
 from backend.security.policy import RiskTier, get_tool_risk, redact_sensitive_fields, requires_confirmation
 
 
@@ -121,6 +122,10 @@ class AivoCore:
         speak_reply: bool = True,
     ) -> dict[str, Any]:
         """Route user input cleanly to either conversational reply or computer task execution."""
+        if mode != "voice":
+            auth = guardian.authorize_execution_path(source=mode)
+            if not auth.get("allowed"):
+                return {"kind": "rejected", "reply": auth.get("message", "Unauthorized.")}
         cleaned = re.sub(r"^(hey|hi|ok)\s+aivo[,!\s]*", "", text.strip(), flags=re.IGNORECASE).strip()
         if not cleaned or cleaned.lower() in ("hey aivo", "hi aivo", "hello aivo", "hi", "hello", "hey"):
             await self._save_conversation("user", text.strip(), language)
@@ -207,6 +212,10 @@ class AivoCore:
         auto_approve_confirm: bool = False,
         depends_on: Optional[str] = None,
     ) -> dict[str, Any]:
+        if mode != "voice":
+            auth = guardian.authorize_execution_path(source=mode)
+            if not auth.get("allowed"):
+                return {"status": "rejected", "error": auth.get("message", "Unauthorized.")}
         self._emergency_stopped = False
         task_id = str(uuid.uuid4())[:8]
         now = _utc_now()
