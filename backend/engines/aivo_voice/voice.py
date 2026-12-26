@@ -114,6 +114,8 @@ class AivoVoice:
         self._reconnect_attempts: int = 0
         self._active_voice_name: str = CONSISTENT_INDIAN_MALE_VOICE
         self._active_stt_provider: str = "groq-whisper"
+        self._active_tts_provider: str = "gemini-live-1"
+        self._gemini_cooldown_until: float = 0.0
         self._greeted_this_session: bool = False
         self._diagnostics_log: deque[dict[str, Any]] = deque(maxlen=50)
         self._response_latencies_ms: deque[float] = deque(maxlen=50)
@@ -297,9 +299,118 @@ class AivoVoice:
                     break
         return first_sent, first_ms
 
+    async def _stream_groq_orpheus_english(self, text: str, gen_id: int, t0: float) -> tuple[bool, float]:
+        """Try Groq Orpheus English male voice (troy) if terms are accepted on Groq account."""
+        groq_key = get_api_key("groq")
+        if not groq_key:
+            return False, 0.0
+        # Only use English-only Orpheus model for ASCII/English utterances
+        if any(ord(ch) > 127 for ch in text):
+            return False, 0.0
+        client = self._get_http_client()
+        resp = await client.post(
+            "https://api.groq.com/openai/v1/audio/speech",
+            headers={"Authorization": f"Bearer {groq_key}"},
+            json={"model": "canopylabs/orpheus-v1-english", "input": text, "voice": "troy", "response_format": "wav"},
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"Groq Orpheus HTTP {resp.status_code}: {resp.text[:140]}")
+        with wave.open(io.BytesIO(resp.content), "rb") as wf:
+            sr = wf.getframerate()
+            raw = wf.readframes(wf.getnframes())
+        arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        if sr != self.output_sample_rate and len(arr) > 0:
+            new_len = max(1, int(len(arr) * self.output_sample_rate / sr))
+            arr = np.interp(np.linspace(0, len(arr) - 1, new_len), np.arange(len(arr)), arr).astype(np.float32)
+        if len(arr) == 0:
+            return False, 0.0
+        ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        self._active_tts_provider = "groq-orpheus/troy"
+        self._last_tts_latency_ms = ms
+        self._response_latencies_ms.append(ms)
+        self.record_diagnostic("TTS_GROQ_ORPHEUS", f"troy: {text}", ms)
+        self._enqueue_pcm(arr, gen_id)
+        return True, ms
+
+    async def _stream_edge_madhur_fallback(self, text: str, gen_id: int, t0: float) -> tuple[bool, float]:
+        """Non-Piper multilingual fallback: hi-IN-MadhurNeural (male, Hindi/Hinglish/Marathi/English)."""
+        import edge_tts
+
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            mp3_buf = bytearray()
+            decoded_pos = 0
+            first_sent = False
+            first_ms = 0.0
+            try:
+                comm = edge_tts.Communicate(text, "hi-IN-MadhurNeural", rate="+6%", pitch="-1Hz")
+                async for ch in comm.stream():
+                    if gen_id != self._generation_id or self._barge_in_event.is_set():
+                        return first_sent, first_ms
+                    if ch["type"] != "audio":
+                        continue
+                    mp3_buf.extend(ch["data"])
+                    if (len(mp3_buf) - decoded_pos) >= 3200:
+                        pcm = self._decode_mp3_bytes(bytes(mp3_buf[decoded_pos:]))
+                        if len(pcm) > 0:
+                            decoded_pos = len(mp3_buf)
+                            if not first_sent:
+                                first_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                                first_sent = True
+                                self._active_tts_provider = "edge-tts/hi-IN-MadhurNeural"
+                                self._last_tts_latency_ms = first_ms
+                                self._response_latencies_ms.append(first_ms)
+                                self.record_diagnostic("TTS_EDGE", f"hi-IN-MadhurNeural: {text}", first_ms)
+                            self._enqueue_pcm(pcm, gen_id)
+                if decoded_pos < len(mp3_buf):
+                    pcm = self._decode_mp3_bytes(bytes(mp3_buf[decoded_pos:]))
+                    if len(pcm) > 0:
+                        if not first_sent:
+                            first_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                            first_sent = True
+                            self._active_tts_provider = "edge-tts/hi-IN-MadhurNeural"
+                            self._last_tts_latency_ms = first_ms
+                            self._response_latencies_ms.append(first_ms)
+                            self.record_diagnostic("TTS_EDGE", f"hi-IN-MadhurNeural: {text}", first_ms)
+                        self._enqueue_pcm(pcm, gen_id)
+                if not mp3_buf:
+                    raise RuntimeError("Empty audio from edge-tts")
+                return first_sent, first_ms
+            except Exception as exc:
+                last_exc = exc
+                if self._barge_in_event.is_set() or attempt == 1:
+                    break
+                await asyncio.sleep(0.15)
+        if last_exc is not None:
+            raise last_exc
+        return False, 0.0
+
     async def _stream_sentence_to_pcm(self, text: str, gen_id: int, t0: float) -> tuple[bool, float]:
-        """Exclusively use Gemini Live 1 (Charon male) — no silent voice switching."""
-        return await self._stream_gemini_live_sentence(text, gen_id, t0)
+        """Primary: Gemini Live 1 (Charon) with cooldown -> Groq Orpheus (EN) -> edge-tts MadhurNeural (multilingual)."""
+        now = time.time()
+        if now >= self._gemini_cooldown_until:
+            try:
+                ok, ms = await self._stream_gemini_live_sentence(text, gen_id, t0)
+                if ok:
+                    self._active_tts_provider = f"gemini-live-1/{GEMINI_LIVE_VOICE_NAME}"
+                    return ok, ms
+            except Exception as exc:
+                msg = str(exc)
+                cooldown = 60.0 if ("1011" in msg or "quota" in msg.lower() or "429" in msg) else 15.0
+                self._gemini_cooldown_until = time.time() + cooldown
+                self.record_diagnostic("TTS_FALLBACK", f"Gemini Live cooldown {int(cooldown)}s ({msg[:60]})")
+                self._emit_state_threadsafe({"type": "voice_state", "tts_provider": "fallback", "error_hint": "Gemini quota cooldown — using fallback voice"})
+
+        # Fallback 1: Groq Orpheus male (English only, when org terms accepted)
+        try:
+            ok, ms = await self._stream_groq_orpheus_english(text, gen_id, t0)
+            if ok:
+                return ok, ms
+        except Exception as exc:
+            self.record_diagnostic("TTS_FALLBACK", f"Groq Orpheus skipped ({str(exc)[:60]}) -> hi-IN-MadhurNeural")
+
+        # Fallback 2: Verified non-Piper multilingual Indian male (edge-tts hi-IN-MadhurNeural)
+        return await self._stream_edge_madhur_fallback(text, gen_id, t0)
 
     def _decode_mp3_bytes(self, data: bytes) -> np.ndarray:
         import av
@@ -815,6 +926,8 @@ class AivoVoice:
             "push_to_talk_active": self.push_to_talk_active,
             "language_hint": self.language_hint or "auto",
             "voice_name": self._active_voice_name,
+            "tts_provider": self._active_tts_provider,
+            "gemini_cooldown_remaining_s": max(0, int(self._gemini_cooldown_until - time.time())),
             "stt_provider": self._active_stt_provider,
             "gemini_live_available": bool(get_api_key("gemini")),
             "mic_level": self.mic_level,

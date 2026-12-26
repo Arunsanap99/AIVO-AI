@@ -29,6 +29,7 @@ export default function App() {
   const [metrics, setMetrics] = useState<any>(null)
   const [wakeWordEnabled, setWakeWordEnabled] = useState(false)
   const [languageHint, setLanguageHint] = useState('auto')
+  const [activeProvider, setActiveProvider] = useState('')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [workspaceOpen, setWorkspaceOpen] = useState(false)
 
@@ -63,6 +64,7 @@ export default function App() {
         setListening(Boolean(v.listening))
         setWakeWordEnabled(Boolean(v.wake_word_enabled))
         setLanguageHint(v.language_hint || 'auto')
+        if (v.tts_provider) setActiveProvider(String(v.tts_provider))
         if (v.speaking) {
           setOrbState('speaking')
           setStatusText('Speaking...')
@@ -242,6 +244,9 @@ export default function App() {
           onClick={toggleListening}
         />
         <p className="mt-3 text-xs tracking-widest uppercase text-zinc-400">{statusText}</p>
+        {activeProvider && (
+          <p className="mt-1 text-[10px] tracking-wider text-zinc-600">{activeProvider}</p>
+        )}
 
         {/* Minimal Security Confirmation Overlay (only when action requires approval) */}
         {pendingConfirm && (
