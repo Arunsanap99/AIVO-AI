@@ -207,7 +207,7 @@ class AivoCore:
                 aivo_voice.speak(reply, language=language)
             return {"kind": "control", "action": "acknowledged", "reply": reply}
 
-        if lower in ("nahi", "no", "rehne do", "wait, don't do that", "wait don't do that", "cancel", "cancel task", "abort", "stop task", "stop the current task"):
+        if lower in ("nahi", "no", "rehne do", "wait, don't do that", "wait don't do that", "cancel", "cancel task", "abort", "stop task", "stop current task", "stop the current task"):
             cancelled = 0
             for tid in list(self._active_tasks.keys()):
                 await self.cancel_task(tid)
@@ -255,8 +255,10 @@ class AivoCore:
                 aivo_voice.speak(reply, language=language)
             return {"kind": "task_list", "count": len(rows), "tasks": rows, "reply": reply}
 
-        # Direct verified voice command: Create a project note on D:
-        if "project note" in lower and ("d drive" in lower or "d:" in lower or "create" in lower):
+        # Direct verified voice command: Create a note on D:
+        if any(k in lower for k in ("project note", "create a note", "make a note", "note on d")) and (
+            "d drive" in lower or "d:" in lower or "create" in lower or "make" in lower
+        ):
             from pathlib import Path
             from backend.config import BASE_DIR
 
@@ -311,7 +313,11 @@ class AivoCore:
         return {"kind": "task", "task": task, "reply": f"Working on: {task['title']}"}
 
     async def handle_voice_transcript(self, text: str, language: str = "en") -> Optional[dict[str, Any]]:
-        return await self.handle_user_input(text, mode="voice", language=language, speak_reply=True)
+        cid = uuid.uuid4().hex[:8]
+        aivo_voice.record_diagnostic("INTENT", f"[cid={cid}] lang={language} text={text[:80]}")
+        res = await self.handle_user_input(text, mode="voice", language=language, speak_reply=True)
+        aivo_voice.record_diagnostic("VERIFY", f"[cid={cid}] kind={res.get('kind')} action={res.get('action', res.get('app', ''))}")
+        return res
 
     async def submit_task(
         self,

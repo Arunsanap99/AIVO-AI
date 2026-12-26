@@ -351,24 +351,34 @@ class AivoVoice:
         for attempt in range(2):
             mp3_buf = bytearray()
             try:
-                # Natural rate (+0%) and pitch (+0Hz) preserve formant clarity without robotic distortion
+                # Single-pass PyAV MP3 decode avoids mid-frame boundary clicks/crackling
+                t_dec = time.perf_counter()
+                first_mp3_ms: Optional[float] = None
                 comm = edge_tts.Communicate(text, "hi-IN-MadhurNeural", rate="+0%", pitch="+0Hz")
                 async for ch in comm.stream():
                     if gen_id != self._generation_id or self._barge_in_event.is_set():
                         return False, 0.0
                     if ch["type"] == "audio":
+                        if first_mp3_ms is None:
+                            first_mp3_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                         mp3_buf.extend(ch["data"])
+                synth_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 if not mp3_buf:
                     raise RuntimeError("Empty audio from edge-tts")
-                # Single-pass PyAV MP3 decode avoids mid-frame boundary clicks/crackling
+                t_dec = time.perf_counter()
                 pcm = self._decode_mp3_bytes(bytes(mp3_buf))
+                decode_ms = round((time.perf_counter() - t_dec) * 1000.0, 2)
                 if len(pcm) == 0:
                     raise RuntimeError("MP3 decode returned empty PCM")
                 ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 self._active_tts_provider = "edge-tts/hi-IN-MadhurNeural"
                 self._last_tts_latency_ms = ms
                 self._response_latencies_ms.append(ms)
-                self.record_diagnostic("TTS_EDGE", f"hi-IN-MadhurNeural: {text}", ms)
+                self.record_diagnostic(
+                    "TTS_EDGE",
+                    f"first_mp3={first_mp3_ms}ms synth={synth_ms}ms decode={decode_ms}ms total={ms}ms",
+                    ms,
+                )
                 self._enqueue_pcm(pcm, gen_id)
                 return True, ms
             except Exception as exc:
