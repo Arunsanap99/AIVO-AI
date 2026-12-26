@@ -30,8 +30,9 @@ MODELS_DIR = BASE_DIR / "models" / "whisper"
 PIPER_MODEL_PATH = BASE_DIR / "models" / "piper" / "hi_IN-rohan-medium.onnx"
 os.environ.setdefault("HF_HOME", str(BASE_DIR / ".cache" / "huggingface"))
 
-CONSISTENT_INDIAN_MALE_VOICE = "piper:hi_IN-rohan-medium" if PIPER_MODEL_PATH.exists() else "hi-IN-MadhurNeural"
+CONSISTENT_INDIAN_MALE_VOICE = "gemini-live:gemini-live-1" if get_api_key("gemini") else ("piper:hi_IN-rohan-medium" if PIPER_MODEL_PATH.exists() else "hi-IN-MadhurNeural")
 SUPPORTED_INDIAN_VOICES: dict[str, str] = {
+    "gemini-live:gemini-live-1": "Gemini Live 1 Native Audio (24kHz PCM, primary)",
     "piper:hi_IN-rohan-medium": "Local Piper Indian Male (Offline, <100ms warm)",
     "hi-IN-MadhurNeural": "Indian Male Neural (edge-tts fallback)",
     "en-IN-PrabhatNeural": "Indian English Male (edge-tts)",
@@ -294,9 +295,65 @@ class AivoVoice:
             self._enqueue_pcm(arr, gen_id)
         return first_sent, first_ms
 
+    async def _stream_gemini_live_sentence(self, text: str, gen_id: int, t0: float) -> tuple[bool, float]:
+        """Stream 24 kHz raw PCM from verified Gemini Live (gemini-live-1) directly to speaker queue."""
+        api_key = get_api_key("gemini")
+        if not api_key:
+            return False, 0.0
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+        first_sent = False
+        first_ms = 0.0
+        async with client.aio.live.connect(
+            model="gemini-live-1",
+            config=types.LiveConnectConfig(
+                response_modalities=["AUDIO"],
+                system_instruction=(
+                    "You are Aivo, a natural Indian male voice assistant. "
+                    "Speak the user's text clearly in a warm, natural Indian accent (English/Hindi/Hinglish) without adding extra commentary."
+                ),
+            ),
+        ) as session:
+            await session.send_client_content(
+                turns=types.Content(role="user", parts=[types.Part(text=f"Speak this naturally verbatim: {text}")]),
+                turn_complete=True,
+            )
+            async for msg in session.receive():
+                if gen_id != self._generation_id or self._barge_in_event.is_set():
+                    return first_sent, first_ms
+                sc = getattr(msg, "server_content", None)
+                if sc and sc.model_turn:
+                    for part in sc.model_turn.parts:
+                        inline = getattr(part, "inline_data", None)
+                        if inline and inline.data:
+                            pcm_i16 = np.frombuffer(inline.data, dtype=np.int16)
+                            pcm_f32 = pcm_i16.astype(np.float32) / 32768.0
+                            if len(pcm_f32) > 0:
+                                if not first_sent:
+                                    first_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                                    first_sent = True
+                                    self._last_tts_latency_ms = first_ms
+                                    self._response_latencies_ms.append(first_ms)
+                                    self.record_diagnostic("TTS_GEMINI_LIVE", f"gemini-live-1: {text}", first_ms)
+                                self._enqueue_pcm(pcm_f32, gen_id)
+                if sc and sc.turn_complete:
+                    break
+        return first_sent, first_ms
+
     async def _stream_sentence_to_pcm(self, text: str, gen_id: int, t0: float) -> tuple[bool, float]:
-        """Route to local Piper ONNX when selected (fallback: hi-IN-MadhurNeural edge-tts)."""
+        """Route: Gemini Live 1 native audio -> Local Piper ONNX -> edge-tts hi-IN-MadhurNeural."""
         voice_id = self._active_voice_name
+        if voice_id.startswith("gemini-live:"):
+            try:
+                ok, ms = await self._stream_gemini_live_sentence(text, gen_id, t0)
+                if ok:
+                    return ok, ms
+            except Exception as exc:
+                self.record_diagnostic("TTS_FALLBACK", f"Gemini Live failed ({exc}) -> Piper/edge-tts")
+            voice_id = "piper:hi_IN-rohan-medium" if PIPER_MODEL_PATH.exists() else "hi-IN-MadhurNeural"
+
         if voice_id.startswith("piper:"):
             try:
                 ok, ms = await self._stream_piper_sentence(text, gen_id, t0)
