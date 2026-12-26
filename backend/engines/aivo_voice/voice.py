@@ -307,8 +307,14 @@ class AivoVoice:
         VOICE_PREFS_PATH.write_text(_json.dumps(self._language_voice_prefs, indent=2), encoding="utf-8")
         return self.get_voice_preferences()
 
-    def _resolve_fallback_voice(self, language: Optional[str] = None) -> str:
-        lang_key = (language or self.language_hint or "hi").lower().strip()
+    def _resolve_fallback_voice(self, language: Optional[str] = None, text: str = "") -> str:
+        raw_lang = (language or "").lower().strip()
+        if not raw_lang and text:
+            if re.search(r"[\u0900-\u097F]", text):
+                raw_lang = "mr" if any(t in text for t in ("आहे", "नाही", "मला", "तुम्ही", "काय", "सांगा", "साठी", "कोणती")) else "hi"
+            else:
+                raw_lang = "en"
+        lang_key = raw_lang or (self.language_hint or "en").lower().strip()
         if lang_key.startswith("en"):
             key = "en"
         elif lang_key.startswith("mr") or "marathi" in lang_key:
@@ -317,7 +323,7 @@ class AivoVoice:
             key = "hinglish"
         else:
             key = "hi"
-        return self._language_voice_prefs.get(key, "hi-IN-MadhurNeural")
+        return self._language_voice_prefs.get(key, "en-IN-PrabhatNeural" if key == "en" else "hi-IN-MadhurNeural")
 
     def set_voice(self, voice_id: str) -> dict[str, Any]:
         """Lock AIVO to one consistent Indian neural voice across all languages."""
@@ -425,7 +431,7 @@ class AivoVoice:
         """Non-Piper multilingual fallback using user-selected per-language voice at natural rate/pitch."""
         import edge_tts
 
-        selected_voice = self._resolve_fallback_voice(language)
+        selected_voice = self._resolve_fallback_voice(language, text=text)
         last_exc: Optional[Exception] = None
         for attempt in range(2):
             mp3_buf = bytearray()
@@ -684,14 +690,14 @@ class AivoVoice:
         if self._greeted_this_session:
             return {"status": "skipped", "reason": "already_greeted"}
         self._greeted_this_session = True
-        self.speak(phrase, async_mode=True)
+        self.speak(phrase, async_mode=True, language="en")
         self.record_diagnostic("GREETING", f"Startup greeting queued via {self._active_voice_name}/{GEMINI_LIVE_VOICE_NAME}")
         return {"status": "greeted", "phrase": phrase, "voice": self._active_voice_name}
 
     def test_voice(self) -> dict[str, Any]:
         phrase = "Hello! I'm Aivo. How can I help you?"
         try:
-            self.speak(phrase, async_mode=True)
+            self.speak(phrase, async_mode=True, language="en")
             return {
                 "status": "ok",
                 "phrase": phrase,
@@ -780,34 +786,50 @@ class AivoVoice:
         from faster_whisper import WhisperModel
 
         MODELS_DIR.mkdir(parents=True, exist_ok=True)
-        self._whisper_model = WhisperModel(
-            model_size,
-            device="cpu",
-            compute_type="int8",
-            cpu_threads=6,
-            download_root=str(MODELS_DIR),
-        )
+        try:
+            self._whisper_model = WhisperModel(
+                model_size,
+                device="cpu",
+                compute_type="int8",
+                cpu_threads=6,
+                download_root=str(MODELS_DIR),
+                local_files_only=True,
+            )
+        except Exception:
+            self._whisper_model = WhisperModel(
+                model_size,
+                device="cpu",
+                compute_type="int8",
+                cpu_threads=6,
+                download_root=str(MODELS_DIR),
+            )
         return self._whisper_model
 
     def _transcribe_local_whisper(self, audio_f32: np.ndarray) -> tuple[str, str]:
         model = self.load_whisper("base")
+        # Gentle auto-gain for quiet Intel SST laptop microphones without clipping
+        peak = float(np.max(np.abs(audio_f32))) if len(audio_f32) > 0 else 0.0
+        proc_audio = audio_f32 * min(8.0, 0.7 / peak) if 0.004 < peak < 0.25 else audio_f32
         segments, info = model.transcribe(
-            audio_f32,
+            proc_audio,
             language=self.language_hint,
             vad_filter=True,
             beam_size=1,
             without_timestamps=True,
-            no_speech_threshold=0.6,
-            log_prob_threshold=-1.0,
+            no_speech_threshold=0.75,
+            log_prob_threshold=-1.4,
         )
         parts: list[str] = []
         for seg in segments:
-            if getattr(seg, "no_speech_prob", 0.0) > 0.6 or getattr(seg, "avg_logprob", 0.0) < -1.0:
+            if getattr(seg, "no_speech_prob", 0.0) > 0.75 or getattr(seg, "avg_logprob", 0.0) < -1.4:
                 continue
             txt = seg.text.strip()
             if txt and txt.lower().strip(" .!?") not in _HALLUCINATION_PHRASES:
                 parts.append(txt)
-        return " ".join(parts).strip(), getattr(info, "language", "unknown")
+        joined = " ".join(parts).strip()
+        if not joined:
+            self.record_diagnostic("STT_EMPTY", f"Local whisper returned empty (peak={peak:.4f}, dur={len(audio_f32)/self.sample_rate:.2f}s)")
+        return joined, getattr(info, "language", "unknown")
 
     async def transcribe_with_fallback(self, audio_f32: np.ndarray) -> tuple[str, str, str]:
         """Multi-provider STT: Groq whisper-large-v3-turbo -> local faster-whisper fallback."""
@@ -987,8 +1009,8 @@ class AivoVoice:
                                 }
                             )
 
-                        # Responsive barge-in threshold: never block real human voice with tts_level*0.28!
-                        threshold = max(0.024, noise_floor * 2.8) if self.speaking else max(0.014, noise_floor * 2.2)
+                        # Responsive barge-in & quiet-mic threshold: never drop soft laptop voice or block real speech
+                        threshold = max(0.022, noise_floor * 2.6) if self.speaking else max(0.008, noise_floor * 2.0)
 
                         if rms > threshold:
                             if consecutive_loud == 0:
