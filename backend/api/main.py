@@ -19,7 +19,7 @@ from backend.database.db import db
 from backend.engines.aivo_operator.operator import aivo_operator
 from backend.engines.aivo_vision.vision import aivo_vision
 from backend.engines.aivo_voice.livekit_bridge import livekit_bridge
-from backend.engines.aivo_voice.voice import aivo_voice
+from backend.engines.aivo_voice.voice import SUPPORTED_INDIAN_VOICES, aivo_voice
 from backend.engines.browser.browser_engine import browser_engine
 from backend.engines.cognitive.planner import decompose_objective
 from backend.engines.connect.remote import aivo_connect
@@ -329,6 +329,16 @@ async def voice_test_mic() -> dict[str, Any]:
 async def voice_set_language(lang: str) -> dict[str, Any]:
     aivo_voice.language_hint = None if lang == "auto" else lang
     return {"language_hint": aivo_voice.language_hint or "auto"}
+
+
+@app.get("/api/voice/voices")
+async def voice_list_voices() -> dict[str, Any]:
+    return {"active": aivo_voice._active_voice_name, "voices": SUPPORTED_INDIAN_VOICES}
+
+
+@app.post("/api/voice/select/{voice_id}")
+async def voice_select_voice(voice_id: str) -> dict[str, Any]:
+    return aivo_voice.set_voice(voice_id)
 
 
 @app.post("/api/voice/livekit/test")

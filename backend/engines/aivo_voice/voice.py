@@ -30,6 +30,11 @@ MODELS_DIR = BASE_DIR / "models" / "whisper"
 os.environ.setdefault("HF_HOME", str(BASE_DIR / ".cache" / "huggingface"))
 
 CONSISTENT_INDIAN_MALE_VOICE = "hi-IN-MadhurNeural"
+SUPPORTED_INDIAN_VOICES: dict[str, str] = {
+    "hi-IN-MadhurNeural": "Indian Male (Hindi/Hinglish/English)",
+    "en-IN-PrabhatNeural": "Indian English Male",
+    "hi-IN-SwaraNeural": "Indian Female (Hindi/Hinglish/English)",
+}
 
 TranscriptCallback = Callable[[str, str], Awaitable[None]]
 StateCallback = Callable[[dict[str, Any]], Awaitable[None]]
@@ -221,32 +226,105 @@ class AivoVoice:
                 break
             self._audio_out_q.put((gen_id, pcm_f32[i : i + block]))
 
+    def set_voice(self, voice_id: str) -> dict[str, Any]:
+        """Lock AIVO to one consistent Indian neural voice across all languages."""
+        if voice_id not in SUPPORTED_INDIAN_VOICES:
+            return {"status": "error", "error": f"Unsupported voice: {voice_id}", "supported": list(SUPPORTED_INDIAN_VOICES.keys())}
+        self._active_voice_name = voice_id
+        self.record_diagnostic("VOICE", f"Locked voice to {voice_id}")
+        return {"status": "ok", "voice_name": self._active_voice_name, "label": SUPPORTED_INDIAN_VOICES[voice_id]}
+
+    async def _stream_sentence_to_pcm(self, text: str, gen_id: int, t0: float) -> tuple[bool, float]:
+        """Stream edge-tts MP3 chunks and decode/enqueue immediately as playable chunks arrive."""
+        import av
+        import edge_tts
+
+        voice_id = self._active_voice_name
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            mp3_buf = bytearray()
+            decoded_pos = 0
+            first_audio_ms = 0.0
+            first_sent = False
+            try:
+                comm = edge_tts.Communicate(text, voice_id, rate="+6%", pitch="-1Hz")
+                async for chunk in comm.stream():
+                    if gen_id != self._generation_id or self._barge_in_event.is_set():
+                        return False, first_audio_ms
+                    if chunk["type"] != "audio":
+                        continue
+                    mp3_buf.extend(chunk["data"])
+                    # Decode incrementally once we have ~3.2 KB of MP3 frames (~0.5s audio)
+                    if (len(mp3_buf) - decoded_pos) >= 3200:
+                        slice_bytes = bytes(mp3_buf[decoded_pos:])
+                        pcm = self._decode_mp3_bytes(slice_bytes)
+                        if len(pcm) > 0:
+                            decoded_pos = len(mp3_buf)
+                            if not first_sent:
+                                first_audio_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                                first_sent = True
+                                self._last_tts_latency_ms = first_audio_ms
+                                self._response_latencies_ms.append(first_audio_ms)
+                                self.record_diagnostic("TTS_STREAM", f"{voice_id}: {text}", first_audio_ms)
+                            self._enqueue_pcm(pcm, gen_id)
+                # Flush remaining tail bytes
+                if decoded_pos < len(mp3_buf):
+                    pcm = self._decode_mp3_bytes(bytes(mp3_buf[decoded_pos:]))
+                    if len(pcm) > 0:
+                        if not first_sent:
+                            first_audio_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                            first_sent = True
+                            self._last_tts_latency_ms = first_audio_ms
+                            self._response_latencies_ms.append(first_audio_ms)
+                            self.record_diagnostic("TTS_STREAM", f"{voice_id}: {text}", first_audio_ms)
+                        self._enqueue_pcm(pcm, gen_id)
+                if not mp3_buf:
+                    raise RuntimeError("Empty audio received from edge-tts")
+                return first_sent, first_audio_ms
+            except Exception as exc:
+                last_exc = exc
+                if self._barge_in_event.is_set() or attempt == 1:
+                    break
+                await asyncio.sleep(0.15)
+        if last_exc is not None:
+            raise last_exc
+        return False, 0.0
+
+    def _decode_mp3_bytes(self, data: bytes) -> np.ndarray:
+        import av
+
+        if not data:
+            return np.zeros(0, dtype="float32")
+        buf = io.BytesIO(data)
+        try:
+            container = av.open(buf, format="mp3")
+            resampler = av.AudioResampler(format="flt", layout="mono", rate=self.output_sample_rate)
+            parts: list[np.ndarray] = []
+            for frame in container.decode(audio=0):
+                for r in resampler.resample(frame):
+                    parts.append(r.to_ndarray().reshape(-1).astype("float32"))
+            container.close()
+            return np.concatenate(parts) if parts else np.zeros(0, dtype="float32")
+        except Exception:
+            return np.zeros(0, dtype="float32")
+
     async def _synthesize_sentence_pcm(self, text: str) -> np.ndarray:
         """Synthesize natural Indian male voice (hi-IN-MadhurNeural) with 1 retry on transient WS 1006."""
-        import av
         import edge_tts
 
         last_exc: Optional[Exception] = None
         for attempt in range(2):
             try:
-                comm = edge_tts.Communicate(text, CONSISTENT_INDIAN_MALE_VOICE, rate="+4%", pitch="-2Hz")
-                mp3_buf = io.BytesIO()
+                comm = edge_tts.Communicate(text, self._active_voice_name, rate="+6%", pitch="-1Hz")
+                mp3_buf = bytearray()
                 async for chunk in comm.stream():
                     if self._barge_in_event.is_set():
                         return np.zeros(0, dtype="float32")
                     if chunk["type"] == "audio":
-                        mp3_buf.write(chunk["data"])
-                if mp3_buf.tell() == 0:
+                        mp3_buf.extend(chunk["data"])
+                if not mp3_buf:
                     raise RuntimeError("Empty audio received from edge-tts")
-                mp3_buf.seek(0)
-                container = av.open(mp3_buf, format="mp3")
-                resampler = av.AudioResampler(format="flt", layout="mono", rate=self.output_sample_rate)
-                parts: list[np.ndarray] = []
-                for frame in container.decode(audio=0):
-                    for r in resampler.resample(frame):
-                        parts.append(r.to_ndarray().reshape(-1).astype("float32"))
-                container.close()
-                return np.concatenate(parts) if parts else np.zeros(0, dtype="float32")
+                return self._decode_mp3_bytes(bytes(mp3_buf))
             except Exception as exc:
                 last_exc = exc
                 if self._barge_in_event.is_set() or attempt == 1:
@@ -257,7 +335,7 @@ class AivoVoice:
         return np.zeros(0, dtype="float32")
 
     def speak(self, text: str, async_mode: bool = True, language: Optional[str] = None) -> None:
-        """Stream speech sentence-by-sentence in one consistent Indian male voice (cancellable by barge-in)."""
+        """Stream speech chunk-by-chunk in one locked Indian neural voice (cancellable by barge-in)."""
         cleaned = text.strip()
         if not cleaned:
             return
@@ -269,22 +347,12 @@ class AivoVoice:
 
         async def _stream_tts() -> None:
             t0 = time.perf_counter()
-            first_logged = False
             try:
                 self._emit_state_threadsafe({"type": "voice_state", "speaking": True, "tts_level": 0.4})
                 for sentence in _split_sentences(cleaned):
                     if gen_id != self._generation_id or self._barge_in_event.is_set():
                         break
-                    pcm = await self._synthesize_sentence_pcm(sentence)
-                    if gen_id != self._generation_id or self._barge_in_event.is_set():
-                        break
-                    if not first_logged and len(pcm) > 0:
-                        first_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                        self._last_tts_latency_ms = first_ms
-                        self._response_latencies_ms.append(first_ms)
-                        self.record_diagnostic("TTS", f"{CONSISTENT_INDIAN_MALE_VOICE}: {sentence}", first_ms)
-                        first_logged = True
-                    self._enqueue_pcm(pcm, gen_id)
+                    await self._stream_sentence_to_pcm(sentence, gen_id, t0)
             except asyncio.CancelledError:
                 return
             except Exception as exc:
@@ -722,7 +790,7 @@ class AivoVoice:
             "wake_word_enabled": self.wake_word_enabled,
             "push_to_talk_active": self.push_to_talk_active,
             "language_hint": self.language_hint or "auto",
-            "voice_name": CONSISTENT_INDIAN_MALE_VOICE,
+            "voice_name": self._active_voice_name,
             "stt_provider": self._active_stt_provider,
             "gemini_live_available": bool(get_api_key("gemini")),
             "mic_level": self.mic_level,
