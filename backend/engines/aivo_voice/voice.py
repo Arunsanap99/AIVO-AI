@@ -231,12 +231,15 @@ class AivoVoice:
     def _enqueue_pcm(self, pcm_f32: np.ndarray, gen_id: int) -> None:
         if len(pcm_f32) == 0 or gen_id != self._generation_id or self._barge_in_event.is_set():
             return
+        # Ensure finite, contiguous float32 mono without hard digital clipping
+        clean = np.nan_to_num(np.asarray(pcm_f32, dtype=np.float32).reshape(-1), nan=0.0, posinf=0.0, neginf=0.0)
+        clean = np.clip(clean, -0.98, 0.98)
         self._ensure_player_thread()
-        block = int(self.output_sample_rate * 0.02)  # 20ms frames for <50ms barge-in
-        for i in range(0, len(pcm_f32), block):
+        block = int(self.output_sample_rate * 0.04)  # 40ms frames eliminate underrun crackle; stream.abort() stays <10ms
+        for i in range(0, len(clean), block):
             if gen_id != self._generation_id or self._barge_in_event.is_set():
                 break
-            self._audio_out_q.put((gen_id, pcm_f32[i : i + block]))
+            self._audio_out_q.put((gen_id, clean[i : i + block]))
 
     def set_voice(self, voice_id: str) -> dict[str, Any]:
         """Lock AIVO to one consistent Indian neural voice across all languages."""
@@ -268,7 +271,7 @@ class AivoVoice:
                 ),
                 system_instruction=(
                     "You are Aivo, a natural Indian male voice assistant. "
-                    "Speak clearly in a warm, natural Indian male accent (English/Hindi/Hinglish/Marathi) at a brisk conversational pace. "
+                    "Speak clearly in a warm, natural Indian male accent (English/Hindi/Hinglish/Marathi) at a natural conversational pace. "
                     "Read only the requested text verbatim with zero extra commentary."
                 ),
             ),
@@ -317,11 +320,19 @@ class AivoVoice:
             raise RuntimeError(f"Groq Orpheus HTTP {resp.status_code}: {resp.text[:140]}")
         with wave.open(io.BytesIO(resp.content), "rb") as wf:
             sr = wf.getframerate()
+            ch = wf.getnchannels()
             raw = wf.readframes(wf.getnframes())
         arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        if ch > 1:
+            arr = arr.reshape(-1, ch).mean(axis=1)
         if sr != self.output_sample_rate and len(arr) > 0:
-            new_len = max(1, int(len(arr) * self.output_sample_rate / sr))
-            arr = np.interp(np.linspace(0, len(arr) - 1, new_len), np.arange(len(arr)), arr).astype(np.float32)
+            import av
+
+            resampler = av.AudioResampler(format="flt", layout="mono", rate=self.output_sample_rate)
+            frame = av.AudioFrame.from_ndarray(arr.reshape(1, -1), format="flt", layout="mono")
+            frame.sample_rate = sr
+            parts = [r.to_ndarray().reshape(-1).astype(np.float32) for r in resampler.resample(frame)]
+            arr = np.concatenate(parts) if parts else arr
         if len(arr) == 0:
             return False, 0.0
         ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -333,49 +344,33 @@ class AivoVoice:
         return True, ms
 
     async def _stream_edge_madhur_fallback(self, text: str, gen_id: int, t0: float) -> tuple[bool, float]:
-        """Non-Piper multilingual fallback: hi-IN-MadhurNeural (male, Hindi/Hinglish/Marathi/English)."""
+        """Non-Piper multilingual fallback: hi-IN-MadhurNeural with clean single-pass decode & natural rate/pitch."""
         import edge_tts
 
         last_exc: Optional[Exception] = None
         for attempt in range(2):
             mp3_buf = bytearray()
-            decoded_pos = 0
-            first_sent = False
-            first_ms = 0.0
             try:
-                comm = edge_tts.Communicate(text, "hi-IN-MadhurNeural", rate="+6%", pitch="-1Hz")
+                # Natural rate (+0%) and pitch (+0Hz) preserve formant clarity without robotic distortion
+                comm = edge_tts.Communicate(text, "hi-IN-MadhurNeural", rate="+0%", pitch="+0Hz")
                 async for ch in comm.stream():
                     if gen_id != self._generation_id or self._barge_in_event.is_set():
-                        return first_sent, first_ms
-                    if ch["type"] != "audio":
-                        continue
-                    mp3_buf.extend(ch["data"])
-                    if (len(mp3_buf) - decoded_pos) >= 3200:
-                        pcm = self._decode_mp3_bytes(bytes(mp3_buf[decoded_pos:]))
-                        if len(pcm) > 0:
-                            decoded_pos = len(mp3_buf)
-                            if not first_sent:
-                                first_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                                first_sent = True
-                                self._active_tts_provider = "edge-tts/hi-IN-MadhurNeural"
-                                self._last_tts_latency_ms = first_ms
-                                self._response_latencies_ms.append(first_ms)
-                                self.record_diagnostic("TTS_EDGE", f"hi-IN-MadhurNeural: {text}", first_ms)
-                            self._enqueue_pcm(pcm, gen_id)
-                if decoded_pos < len(mp3_buf):
-                    pcm = self._decode_mp3_bytes(bytes(mp3_buf[decoded_pos:]))
-                    if len(pcm) > 0:
-                        if not first_sent:
-                            first_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                            first_sent = True
-                            self._active_tts_provider = "edge-tts/hi-IN-MadhurNeural"
-                            self._last_tts_latency_ms = first_ms
-                            self._response_latencies_ms.append(first_ms)
-                            self.record_diagnostic("TTS_EDGE", f"hi-IN-MadhurNeural: {text}", first_ms)
-                        self._enqueue_pcm(pcm, gen_id)
+                        return False, 0.0
+                    if ch["type"] == "audio":
+                        mp3_buf.extend(ch["data"])
                 if not mp3_buf:
                     raise RuntimeError("Empty audio from edge-tts")
-                return first_sent, first_ms
+                # Single-pass PyAV MP3 decode avoids mid-frame boundary clicks/crackling
+                pcm = self._decode_mp3_bytes(bytes(mp3_buf))
+                if len(pcm) == 0:
+                    raise RuntimeError("MP3 decode returned empty PCM")
+                ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                self._active_tts_provider = "edge-tts/hi-IN-MadhurNeural"
+                self._last_tts_latency_ms = ms
+                self._response_latencies_ms.append(ms)
+                self.record_diagnostic("TTS_EDGE", f"hi-IN-MadhurNeural: {text}", ms)
+                self._enqueue_pcm(pcm, gen_id)
+                return True, ms
             except Exception as exc:
                 last_exc = exc
                 if self._barge_in_event.is_set() or attempt == 1:
@@ -437,7 +432,7 @@ class AivoVoice:
         last_exc: Optional[Exception] = None
         for attempt in range(2):
             try:
-                comm = edge_tts.Communicate(text, self._active_voice_name, rate="+6%", pitch="-1Hz")
+                comm = edge_tts.Communicate(text, "hi-IN-MadhurNeural", rate="+0%", pitch="+0Hz")
                 mp3_buf = bytearray()
                 async for chunk in comm.stream():
                     if self._barge_in_event.is_set():
