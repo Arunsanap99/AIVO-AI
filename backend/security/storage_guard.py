@@ -58,7 +58,7 @@ def dpapi_unprotect(ciphertext: bytes) -> bytes:
         kernel32.LocalFree(blob_out.pbData)
 
 
-def check_disk_space(min_c_gb: float = 1.0, min_d_gb: float = 5.0) -> dict[str, Any]:
+def check_disk_space(min_c_gb: float = 5.0, min_d_gb: float = 5.0) -> dict[str, Any]:
     """Check C: and D: free space and flag critical low-disk conditions."""
     c_free = round(shutil.disk_usage("C:\\").free / (1024 ** 3), 2)
     try:
