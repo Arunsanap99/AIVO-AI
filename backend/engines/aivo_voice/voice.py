@@ -27,16 +27,12 @@ from backend.security.voice_auth import voice_auth
 logger = logging.getLogger("aivo.voice")
 
 MODELS_DIR = BASE_DIR / "models" / "whisper"
-PIPER_MODEL_PATH = BASE_DIR / "models" / "piper" / "hi_IN-rohan-medium.onnx"
 os.environ.setdefault("HF_HOME", str(BASE_DIR / ".cache" / "huggingface"))
 
-CONSISTENT_INDIAN_MALE_VOICE = "gemini-live:gemini-live-1" if get_api_key("gemini") else ("piper:hi_IN-rohan-medium" if PIPER_MODEL_PATH.exists() else "hi-IN-MadhurNeural")
+CONSISTENT_INDIAN_MALE_VOICE = "gemini-live:gemini-live-1"
+GEMINI_LIVE_VOICE_NAME = "Charon"
 SUPPORTED_INDIAN_VOICES: dict[str, str] = {
-    "gemini-live:gemini-live-1": "Gemini Live 1 Native Audio (24kHz PCM, primary)",
-    "piper:hi_IN-rohan-medium": "Local Piper Indian Male (Offline, <100ms warm)",
-    "hi-IN-MadhurNeural": "Indian Male Neural (edge-tts fallback)",
-    "en-IN-PrabhatNeural": "Indian English Male (edge-tts)",
-    "hi-IN-SwaraNeural": "Indian Female Neural (edge-tts)",
+    "gemini-live:gemini-live-1": "Gemini Live 1 Native Audio (Charon, Male, Indian Accent)",
 }
 
 TranscriptCallback = Callable[[str, str], Awaitable[None]]
@@ -96,7 +92,6 @@ class AivoVoice:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._http_client: Optional[httpx.AsyncClient] = None
         self._whisper_model: Any = None
-        self._piper_voice: Any = None
 
         self._audio_out_q: queue.Queue[Optional[tuple[int, np.ndarray]]] = queue.Queue()
         self._player_thread: Optional[threading.Thread] = None
@@ -248,58 +243,11 @@ class AivoVoice:
         self.record_diagnostic("VOICE", f"Locked voice to {voice_id}")
         return {"status": "ok", "voice_name": self._active_voice_name, "label": SUPPORTED_INDIAN_VOICES[voice_id]}
 
-    def _get_piper_voice(self) -> Any:
-        if self._piper_voice is not None:
-            return self._piper_voice
-        if not PIPER_MODEL_PATH.exists():
-            return None
-        from piper import PiperVoice
-
-        self._piper_voice = PiperVoice.load(str(PIPER_MODEL_PATH))
-        return self._piper_voice
-
-    async def _stream_piper_sentence(self, text: str, gen_id: int, t0: float) -> tuple[bool, float]:
-        """Synthesize via local Piper ONNX (hi_IN-rohan-medium) with <100ms warm first-audio latency."""
-        voice = self._get_piper_voice()
-        if voice is None:
-            return False, 0.0
-        sr = int(voice.config.sample_rate)
-        first_sent = False
-        first_ms = 0.0
-        loop = asyncio.get_running_loop()
-
-        def _synth() -> list[np.ndarray]:
-            chunks: list[np.ndarray] = []
-            for ch in voice.synthesize(text):
-                if gen_id != self._generation_id or self._barge_in_event.is_set():
-                    break
-                arr = ch.audio_int16_array.astype(np.float32) / 32768.0
-                if sr != self.output_sample_rate and len(arr) > 0:
-                    new_len = max(1, int(len(arr) * self.output_sample_rate / sr))
-                    arr = np.interp(np.linspace(0, len(arr) - 1, new_len), np.arange(len(arr)), arr).astype(np.float32)
-                chunks.append(arr)
-            return chunks
-
-        chunks = await loop.run_in_executor(None, _synth)
-        for arr in chunks:
-            if gen_id != self._generation_id or self._barge_in_event.is_set():
-                return first_sent, first_ms
-            if len(arr) == 0:
-                continue
-            if not first_sent:
-                first_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                first_sent = True
-                self._last_tts_latency_ms = first_ms
-                self._response_latencies_ms.append(first_ms)
-                self.record_diagnostic("TTS_PIPER", f"hi_IN-rohan-medium: {text}", first_ms)
-            self._enqueue_pcm(arr, gen_id)
-        return first_sent, first_ms
-
     async def _stream_gemini_live_sentence(self, text: str, gen_id: int, t0: float) -> tuple[bool, float]:
-        """Stream 24 kHz raw PCM from verified Gemini Live (gemini-live-1) directly to speaker queue."""
+        """Stream 24 kHz raw PCM from verified Gemini Live (gemini-live-1, Charon male) directly to speaker queue."""
         api_key = get_api_key("gemini")
         if not api_key:
-            return False, 0.0
+            raise RuntimeError("Gemini API key not configured for Gemini Live.")
         from google import genai
         from google.genai import types
 
@@ -312,12 +260,12 @@ class AivoVoice:
                 response_modalities=["AUDIO"],
                 speech_config=types.SpeechConfig(
                     voice_config=types.VoiceConfig(
-                        prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Charon")
+                        prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=GEMINI_LIVE_VOICE_NAME)
                     )
                 ),
                 system_instruction=(
                     "You are Aivo, a natural Indian male voice assistant. "
-                    "Speak clearly in a warm, natural Indian male accent (English/Hindi/Hinglish) at a brisk conversational pace. "
+                    "Speak clearly in a warm, natural Indian male accent (English/Hindi/Hinglish/Marathi) at a brisk conversational pace. "
                     "Read only the requested text verbatim with zero extra commentary."
                 ),
             ),
@@ -342,84 +290,15 @@ class AivoVoice:
                                     first_sent = True
                                     self._last_tts_latency_ms = first_ms
                                     self._response_latencies_ms.append(first_ms)
-                                    self.record_diagnostic("TTS_GEMINI_LIVE", f"gemini-live-1: {text}", first_ms)
+                                    self.record_diagnostic("TTS_GEMINI_LIVE", f"gemini-live-1/{GEMINI_LIVE_VOICE_NAME}: {text}", first_ms)
                                 self._enqueue_pcm(pcm_f32, gen_id)
                 if sc and sc.turn_complete:
                     break
         return first_sent, first_ms
 
     async def _stream_sentence_to_pcm(self, text: str, gen_id: int, t0: float) -> tuple[bool, float]:
-        """Route: Gemini Live 1 native audio -> Local Piper ONNX -> edge-tts hi-IN-MadhurNeural."""
-        voice_id = self._active_voice_name
-        if voice_id.startswith("gemini-live:"):
-            try:
-                ok, ms = await self._stream_gemini_live_sentence(text, gen_id, t0)
-                if ok:
-                    return ok, ms
-            except Exception as exc:
-                self.record_diagnostic("TTS_FALLBACK", f"Gemini Live failed ({exc}) -> Piper/edge-tts")
-            voice_id = "piper:hi_IN-rohan-medium" if PIPER_MODEL_PATH.exists() else "hi-IN-MadhurNeural"
-
-        if voice_id.startswith("piper:"):
-            try:
-                ok, ms = await self._stream_piper_sentence(text, gen_id, t0)
-                if ok:
-                    return ok, ms
-            except Exception as exc:
-                self.record_diagnostic("TTS_FALLBACK", f"Piper failed ({exc}) -> hi-IN-MadhurNeural")
-            voice_id = "hi-IN-MadhurNeural"
-
-        import edge_tts
-
-        last_exc: Optional[Exception] = None
-        for attempt in range(2):
-            mp3_buf = bytearray()
-            decoded_pos = 0
-            first_audio_ms = 0.0
-            first_sent = False
-            try:
-                comm = edge_tts.Communicate(text, voice_id, rate="+6%", pitch="-1Hz")
-                async for chunk in comm.stream():
-                    if gen_id != self._generation_id or self._barge_in_event.is_set():
-                        return False, first_audio_ms
-                    if chunk["type"] != "audio":
-                        continue
-                    mp3_buf.extend(chunk["data"])
-                    # Decode incrementally once we have ~3.2 KB of MP3 frames (~0.5s audio)
-                    if (len(mp3_buf) - decoded_pos) >= 3200:
-                        slice_bytes = bytes(mp3_buf[decoded_pos:])
-                        pcm = self._decode_mp3_bytes(slice_bytes)
-                        if len(pcm) > 0:
-                            decoded_pos = len(mp3_buf)
-                            if not first_sent:
-                                first_audio_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                                first_sent = True
-                                self._last_tts_latency_ms = first_audio_ms
-                                self._response_latencies_ms.append(first_audio_ms)
-                                self.record_diagnostic("TTS_STREAM", f"{voice_id}: {text}", first_audio_ms)
-                            self._enqueue_pcm(pcm, gen_id)
-                # Flush remaining tail bytes
-                if decoded_pos < len(mp3_buf):
-                    pcm = self._decode_mp3_bytes(bytes(mp3_buf[decoded_pos:]))
-                    if len(pcm) > 0:
-                        if not first_sent:
-                            first_audio_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                            first_sent = True
-                            self._last_tts_latency_ms = first_audio_ms
-                            self._response_latencies_ms.append(first_audio_ms)
-                            self.record_diagnostic("TTS_STREAM", f"{voice_id}: {text}", first_audio_ms)
-                        self._enqueue_pcm(pcm, gen_id)
-                if not mp3_buf:
-                    raise RuntimeError("Empty audio received from edge-tts")
-                return first_sent, first_audio_ms
-            except Exception as exc:
-                last_exc = exc
-                if self._barge_in_event.is_set() or attempt == 1:
-                    break
-                await asyncio.sleep(0.15)
-        if last_exc is not None:
-            raise last_exc
-        return False, 0.0
+        """Exclusively use Gemini Live 1 (Charon male) — no silent voice switching."""
+        return await self._stream_gemini_live_sentence(text, gen_id, t0)
 
     def _decode_mp3_bytes(self, data: bytes) -> np.ndarray:
         import av
