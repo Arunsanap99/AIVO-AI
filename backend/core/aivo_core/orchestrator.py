@@ -51,7 +51,56 @@ _ACTION_VERBS = (
     "check system",
     "system status",
     "system metrics",
+    # Hindi / Hinglish / Marathi action keywords
+    "ओपन करो",
+    "ओपन कर",
+    "खोलो",
+    "खोल दो",
+    "खोलिए",
+    "बंद करो",
+    "चलाओ",
+    "बनाओ",
+    "उघड",
+    "बंद कर",
+    "open karo",
+    "kholo",
+    "khol do",
+    "band karo",
+    "chalao",
+    "banao",
+    "ughad",
 )
+
+# Direct app alias normalization (Hindi/Devanagari/Hinglish -> native app name)
+_MULTILINGUAL_APP_ALIASES: dict[str, str] = {
+    "notepad": "notepad",
+    "नोटपैड": "notepad",
+    "नौटपेड": "notepad",
+    "नोट फैड": "notepad",
+    "नोट पैड": "notepad",
+    "chrome": "chrome",
+    "क्रोम": "chrome",
+    "vscode": "vscode",
+    "vs code": "vscode",
+    "वीएस कोड": "vscode",
+    "code": "vscode",
+    "calculator": "calc",
+    "calc": "calc",
+    "कैलकुलेटर": "calc",
+    "explorer": "explorer",
+    "terminal": "terminal",
+}
+
+
+def _match_fast_open_app(lower_text: str) -> Optional[str]:
+    """Detect English/Hindi/Hinglish/Marathi 'open <app>' commands reliably."""
+    has_open = any(k in lower_text for k in ("open", "launch", "start", "ओपन", "खोल", "उघड", "khol"))
+    if not has_open or " and " in lower_text or " then " in lower_text:
+        return None
+    for alias, native_name in _MULTILINGUAL_APP_ALIASES.items():
+        if alias in lower_text:
+            return native_name
+    return None
 
 
 def _utc_now() -> str:
@@ -171,13 +220,27 @@ class AivoCore:
             return {"kind": "control", "action": "tasks_cancelled", "cancelled_count": cancelled, "reply": reply}
 
         # Direct verified voice command: Open Autonomous Workspace UI
-        if "workspace" in lower and any(k in lower for k in ("open", "show", "launch")):
+        if "workspace" in lower and any(k in lower for k in ("open", "show", "launch", "ओपन", "खोल")):
             await self.emit({"type": "ui_action", "action": "open_workspace"})
             reply = "Opening the workspace."
             await self._save_conversation("assistant", reply, language)
             if speak_reply and self.voice_feedback_enabled:
                 aivo_voice.speak(reply, language=language)
             return {"kind": "control", "action": "open_workspace", "reply": reply}
+
+        # Direct verified multilingual fast-path: Open Notepad / Chrome / VS Code / Calc / etc.
+        fast_app = _match_fast_open_app(lower)
+        if fast_app:
+            await self._emit_orb_state("executing", f"Opening {fast_app}...")
+            async with self._foreground_lock:
+                res = await execute_tool("open_application", {"app_name": fast_app})
+            ok = isinstance(res, dict) and res.get("status") != "error"
+            reply = f"Opened {fast_app}." if ok else f"Could not open {fast_app}."
+            await self._save_conversation("assistant", reply, language)
+            if speak_reply and self.voice_feedback_enabled:
+                aivo_voice.speak(reply, language=language)
+            await self._emit_orb_state("listening" if aivo_voice.listening else "idle", reply)
+            return {"kind": "task", "verified": ok, "app": fast_app, "result": res, "reply": reply}
 
         # Direct verified voice command: Show current tasks
         if any(k in lower for k in ("show my current tasks", "show tasks", "list tasks", "what are my tasks")):
@@ -226,7 +289,8 @@ class AivoCore:
             try:
                 sys_prompt = (
                     "You are Aivo, a fast, natural Windows voice assistant. "
-                    "Reply in 1 short conversational sentence in the user's language (English/Hindi/Hinglish/Marathi)."
+                    "Reply in 1 short conversational sentence in the user's language (English/Hindi/Hinglish/Marathi). "
+                    "NEVER claim you opened an app, created a file, or ran an action — only answer questions conversationally."
                 )
                 resp = await model_router.generate(cleaned, system_instruction=sys_prompt, prefer_fast=True)
                 reply = resp.text.strip()

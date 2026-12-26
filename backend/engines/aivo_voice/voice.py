@@ -310,9 +310,15 @@ class AivoVoice:
             model="gemini-live-1",
             config=types.LiveConnectConfig(
                 response_modalities=["AUDIO"],
+                speech_config=types.SpeechConfig(
+                    voice_config=types.VoiceConfig(
+                        prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Charon")
+                    )
+                ),
                 system_instruction=(
                     "You are Aivo, a natural Indian male voice assistant. "
-                    "Speak the user's text clearly in a warm, natural Indian accent (English/Hindi/Hinglish) without adding extra commentary."
+                    "Speak clearly in a warm, natural Indian male accent (English/Hindi/Hinglish) at a brisk conversational pace. "
+                    "Read only the requested text verbatim with zero extra commentary."
                 ),
             ),
         ) as session:
