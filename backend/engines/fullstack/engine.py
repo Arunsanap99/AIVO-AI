@@ -14,6 +14,16 @@ from backend.engines.fullstack.state import fullstack_store
 
 _FILE_BLOCK_RE = re.compile(r"<<<FILE:\s*([^>\r\n]+?)\s*>>>\r?\n(.*?)\r?\n<<<END_FILE>>>", re.DOTALL)
 
+REQUIRED_PROJECT_FILES = (
+    "package.json",
+    "index.html",
+    "vite.config.ts",
+    "tsconfig.json",
+    "src/main.tsx",
+    "src/App.tsx",
+    "server/index.js",
+)
+
 
 def _extract_json_object(raw: str) -> dict[str, Any]:
     txt = raw.strip()
@@ -36,30 +46,72 @@ def _parse_file_blocks(raw: str) -> dict[str, str]:
     return files
 
 
+def validate_generated_project(files: dict[str, str]) -> tuple[bool, list[str]]:
+    """Validate all required full-stack files and essential frontend auth/CRUD/accessibility signals."""
+    issues: list[str] = []
+    for req in REQUIRED_PROJECT_FILES:
+        if req not in files or not files[req].strip():
+            issues.append(f"Missing required file: {req}")
+
+    app_src = files.get("src/App.tsx", "").lower()
+    if app_src:
+        for token, label in (
+            ("register", "registration flow"),
+            ("login", "login flow"),
+            ("logout", "logout control"),
+            ("password", "password input"),
+            ("email", "email input"),
+            ("/api/tasks", "backend task API integration"),
+            ("delete", "delete task control"),
+        ):
+            if token not in app_src:
+                issues.append(f"src/App.tsx missing {label} ('{token}')")
+        if not any(attr in app_src for attr in ("placeholder", "aria-label", "<label")):
+            issues.append("src/App.tsx inputs missing accessible labels (label/aria-label/placeholder)")
+        if "error" not in app_src:
+            issues.append("src/App.tsx missing error state handling")
+
+    server_src = files.get("server/index.js", "").lower()
+    if server_src:
+        for token in ("/api/auth/register", "/api/auth/login", "/api/tasks", "scrypt"):
+            if token not in server_src:
+                issues.append(f"server/index.js missing '{token}'")
+
+    return len(issues) == 0, issues
+
+
 async def generate_fullstack_project_files(
     task_id: str,
     request: str,
     workspace: Path,
     stack_hint: str,
+    max_attempts: int = 3,
 ) -> dict[str, Any]:
-    """Ask ModelRouter to generate a maintainable multi-file full-stack project using robust file blocks."""
+    """Ask ModelRouter to generate a complete, validated multi-file full-stack project."""
     t0 = time.perf_counter()
     sys_prompt = (
         "You are AIVO AI's principal full-stack engineer. "
-        "Output each file strictly using this delimiter format (NO markdown code fences, NO JSON escaping):\n"
+        "Output EVERY required file strictly using this delimiter format (NO markdown code fences, NO JSON escaping):\n"
         "<<<FILE: relative/path>>>\n"
         "<raw file content>\n"
         "<<<END_FILE>>>\n"
+        f"You MUST include ALL of these files: {', '.join(REQUIRED_PROJECT_FILES)}.\n"
         "Generate clean, minimal, working multi-file code with zero external CDNs, zero placeholder TODOs, and zero hardcoded API keys. "
+        "Every <input> MUST have a <label>, aria-label, or placeholder. "
         "Never use native C++ addons like better-sqlite3 or bcrypt; use Node built-in 'node:sqlite' (DatabaseSync) and 'node:crypto' (scryptSync/randomBytes/timingSafeEqual)."
     )
-    last_err = ""
-    for attempt in range(2):
-        preferred = "groq" if attempt == 1 else None
+    last_issues: list[str] = []
+    providers_cycle = [None, "groq", "gemini"]
+
+    for attempt in range(max_attempts):
+        feedback_block = ""
+        if last_issues:
+            feedback_block = "\n\nPREVIOUS ATTEMPT FAILED VALIDATION. FIX ALL ISSUES:\n- " + "\n- ".join(last_issues)
+
         resp = await model_router.generate(
-            prompt=f"Objective: {request}\nStack constraints:\n{stack_hint}",
+            prompt=f"Objective: {request}\nStack constraints:\n{stack_hint}{feedback_block}",
             system_instruction=sys_prompt,
-            preferred_provider=preferred,
+            preferred_provider=providers_cycle[attempt % len(providers_cycle)],
             prefer_fast=False,
         )
         files = _parse_file_blocks(resp.text)
@@ -68,24 +120,30 @@ async def generate_fullstack_project_files(
                 parsed = _extract_json_object(resp.text)
                 if isinstance(parsed.get("files"), dict):
                     files = {str(k): str(v) for k, v in parsed["files"].items()}
-            except Exception as exc:
-                last_err = str(exc)
-        if files and "package.json" in files:
+            except Exception:
+                pass
+
+        ok, issues = validate_generated_project(files)
+        if ok:
             written = write_project_files(workspace, files)
             elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
             await fullstack_store.append_log(
-                task_id, "project_generation", f"Generated {len(written)} files via {resp.provider}/{resp.model} in {elapsed} ms"
+                task_id,
+                "project_generation",
+                f"Generated & validated {len(written)} files via {resp.provider}/{resp.model} in {elapsed} ms (attempt {attempt + 1})",
             )
             return {
                 "provider": resp.provider,
                 "model": resp.model,
                 "latency_ms": elapsed,
+                "attempts": attempt + 1,
                 "files": written,
-                "summary": f"Generated {len(written)} files",
+                "summary": f"Generated and validated {len(written)} files",
             }
-        last_err = f"Incomplete file blocks from {resp.provider} (got {list(files.keys())})"
+        last_issues = issues
+        await fullstack_store.record_retry(task_id, "project_generation", attempt + 1, "; ".join(issues[:4]))
 
-    raise ValueError(f"Failed to generate complete project files: {last_err}")
+    raise ValueError(f"Failed to generate valid project after {max_attempts} attempts: {last_issues}")
 
 
 async def diagnose_and_patch(

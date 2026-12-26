@@ -15,7 +15,29 @@ from backend.engines.fullstack.runner import (
     run_workspace_npm,
     write_project_files,
 )
+from backend.engines.fullstack.engine import validate_generated_project
 from backend.engines.fullstack.state import fullstack_store
+
+
+def test_validate_generated_project_enforces_required_files_and_ui() -> None:
+    # Missing src/App.tsx and other files must fail validation
+    ok, issues = validate_generated_project({"package.json": "{}", "server/index.js": "console.log(1)"})
+    assert ok is False
+    assert any("src/App.tsx" in i for i in issues)
+
+    # Placeholder App.tsx without auth/CRUD must fail validation
+    minimal = {
+        "package.json": "{}",
+        "index.html": "<title>x</title>",
+        "vite.config.ts": "export default {}",
+        "tsconfig.json": "{}",
+        "src/main.tsx": "import App from './App'",
+        "src/App.tsx": "export default function App(){ return <div>Hello</div> }",
+        "server/index.js": "/api/auth/register /api/auth/login /api/tasks scrypt",
+    }
+    ok2, issues2 = validate_generated_project(minimal)
+    assert ok2 is False
+    assert any("login flow" in i for i in issues2)
 
 
 def test_workspace_path_traversal_and_secret_protection(tmp_path: Path) -> None:
