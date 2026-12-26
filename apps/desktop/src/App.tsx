@@ -135,6 +135,8 @@ export default function App() {
           } else if (data.type === 'orb_state') {
             setOrbState(data.state as OrbState)
             if (data.status_text) setStatusText(data.status_text)
+          } else if (data.type === 'ui_action' && data.action === 'open_workspace') {
+            setWorkspaceOpen(true)
           } else if (data.type === 'conversation' || data.type === 'task_event' || data.type === 'emergency_stop') {
             fetchSnapshot()
           }

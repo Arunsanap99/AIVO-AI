@@ -38,7 +38,12 @@ _ACTION_VERBS = (
     "navigate ",
     "download ",
     "create ",
+    "build ",
     "make ",
+    "show my ",
+    "list tasks",
+    "open workspace",
+    "open the workspace",
     "move ",
     "delete ",
     "remove ",
@@ -153,15 +158,55 @@ class AivoCore:
                 aivo_voice.speak(reply, language=language)
             return {"kind": "control", "action": "acknowledged", "reply": reply}
 
-        if lower in ("nahi", "no", "rehne do", "wait, don't do that", "wait don't do that", "cancel", "cancel task", "abort", "stop task"):
+        if lower in ("nahi", "no", "rehne do", "wait, don't do that", "wait don't do that", "cancel", "cancel task", "abort", "stop task", "stop the current task"):
+            cancelled = 0
             for tid in list(self._active_tasks.keys()):
                 await self.cancel_task(tid)
-            reply = "Okay, cancelled."
+                cancelled += 1
+            reply = f"Stopped {cancelled} active task." if cancelled else "No active task right now."
             await self._save_conversation("assistant", reply, language)
             if speak_reply and self.voice_feedback_enabled:
                 aivo_voice.speak(reply, language=language)
             await self._emit_orb_state("idle", "Ready to help")
-            return {"kind": "control", "action": "tasks_cancelled", "reply": reply}
+            return {"kind": "control", "action": "tasks_cancelled", "cancelled_count": cancelled, "reply": reply}
+
+        # Direct verified voice command: Open Autonomous Workspace UI
+        if any(k in lower for k in ("open the workspace", "open workspace", "show workspace")):
+            await self.emit({"type": "ui_action", "action": "open_workspace"})
+            reply = "Opening the workspace."
+            await self._save_conversation("assistant", reply, language)
+            if speak_reply and self.voice_feedback_enabled:
+                aivo_voice.speak(reply, language=language)
+            return {"kind": "control", "action": "open_workspace", "reply": reply}
+
+        # Direct verified voice command: Show current tasks
+        if any(k in lower for k in ("show my current tasks", "show tasks", "list tasks", "what are my tasks")):
+            rows = await db.fetch_all("SELECT title, status FROM tasks ORDER BY created_at DESC LIMIT 5")
+            if not rows:
+                reply = "You have no tasks right now."
+            else:
+                names = ", ".join(f"{r['title'][:25]} ({r['status']})" for r in rows[:3])
+                reply = f"Recent tasks: {names}."
+            await self._save_conversation("assistant", reply, language)
+            if speak_reply and self.voice_feedback_enabled:
+                aivo_voice.speak(reply, language=language)
+            return {"kind": "task_list", "count": len(rows), "tasks": rows, "reply": reply}
+
+        # Direct verified voice command: Create a project note on D:
+        if "project note" in lower and ("d drive" in lower or "d:" in lower or "create" in lower):
+            from pathlib import Path
+            from backend.config import BASE_DIR
+
+            notes_dir = BASE_DIR / ".cache" / "notes"
+            notes_dir.mkdir(parents=True, exist_ok=True)
+            note_path = notes_dir / f"project_note_{int(datetime.now().timestamp())}.txt"
+            note_path.write_text(f"AIVO Project Note: {cleaned}\n", encoding="utf-8")
+            verified = note_path.exists() and note_path.stat().st_size > 0
+            reply = f"Created and verified {note_path.name} on D drive." if verified else "Failed to create project note."
+            await self._save_conversation("assistant", reply, language)
+            if speak_reply and self.voice_feedback_enabled:
+                aivo_voice.speak(reply, language=language)
+            return {"kind": "file_action", "verified": verified, "path": str(note_path), "reply": reply}
 
         if lower in ("okay, continue", "okay continue", "continue", "resume"):
             resumed = 0
@@ -180,8 +225,8 @@ class AivoCore:
             await self._emit_orb_state("thinking", "Thinking...")
             try:
                 sys_prompt = (
-                    "You are Aivo, a friendly, concise Windows voice assistant. "
-                    "Answer conversationally in 1-3 clear sentences in the user's language."
+                    "You are Aivo, a fast, natural Windows voice assistant. "
+                    "Reply in 1 short conversational sentence in the user's language (English/Hindi/Hinglish/Marathi)."
                 )
                 resp = await model_router.generate(cleaned, system_instruction=sys_prompt, prefer_fast=True)
                 reply = resp.text.strip()

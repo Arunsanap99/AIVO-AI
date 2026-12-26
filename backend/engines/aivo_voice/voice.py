@@ -222,26 +222,39 @@ class AivoVoice:
             self._audio_out_q.put((gen_id, pcm_f32[i : i + block]))
 
     async def _synthesize_sentence_pcm(self, text: str) -> np.ndarray:
-        """Synthesize natural Indian male voice (hi-IN-MadhurNeural) to 24 kHz float32 PCM."""
+        """Synthesize natural Indian male voice (hi-IN-MadhurNeural) with 1 retry on transient WS 1006."""
         import av
         import edge_tts
 
-        comm = edge_tts.Communicate(text, CONSISTENT_INDIAN_MALE_VOICE, rate="+2%", pitch="-2Hz")
-        mp3_buf = io.BytesIO()
-        async for chunk in comm.stream():
-            if self._barge_in_event.is_set():
-                return np.zeros(0, dtype="float32")
-            if chunk["type"] == "audio":
-                mp3_buf.write(chunk["data"])
-        mp3_buf.seek(0)
-        container = av.open(mp3_buf, format="mp3")
-        resampler = av.AudioResampler(format="flt", layout="mono", rate=self.output_sample_rate)
-        parts: list[np.ndarray] = []
-        for frame in container.decode(audio=0):
-            for r in resampler.resample(frame):
-                parts.append(r.to_ndarray().reshape(-1).astype("float32"))
-        container.close()
-        return np.concatenate(parts) if parts else np.zeros(0, dtype="float32")
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            try:
+                comm = edge_tts.Communicate(text, CONSISTENT_INDIAN_MALE_VOICE, rate="+4%", pitch="-2Hz")
+                mp3_buf = io.BytesIO()
+                async for chunk in comm.stream():
+                    if self._barge_in_event.is_set():
+                        return np.zeros(0, dtype="float32")
+                    if chunk["type"] == "audio":
+                        mp3_buf.write(chunk["data"])
+                if mp3_buf.tell() == 0:
+                    raise RuntimeError("Empty audio received from edge-tts")
+                mp3_buf.seek(0)
+                container = av.open(mp3_buf, format="mp3")
+                resampler = av.AudioResampler(format="flt", layout="mono", rate=self.output_sample_rate)
+                parts: list[np.ndarray] = []
+                for frame in container.decode(audio=0):
+                    for r in resampler.resample(frame):
+                        parts.append(r.to_ndarray().reshape(-1).astype("float32"))
+                container.close()
+                return np.concatenate(parts) if parts else np.zeros(0, dtype="float32")
+            except Exception as exc:
+                last_exc = exc
+                if self._barge_in_event.is_set() or attempt == 1:
+                    break
+                await asyncio.sleep(0.15)
+        if last_exc is not None:
+            raise last_exc
+        return np.zeros(0, dtype="float32")
 
     def speak(self, text: str, async_mode: bool = True, language: Optional[str] = None) -> None:
         """Stream speech sentence-by-sentence in one consistent Indian male voice (cancellable by barge-in)."""

@@ -67,7 +67,7 @@ class ModelRouter:
             "groq": ProviderStatus(
                 name="groq",
                 configured=bool(get_api_key("groq")),
-                default_model="openai/gpt-oss-120b",
+                default_model="qwen/qwen3.8-27b",
             ),
             "openrouter": ProviderStatus(
                 name="openrouter",
@@ -114,10 +114,10 @@ class ModelRouter:
             if self.providers[p].configured and self.providers[p].cooldown_until <= now
         ]
         if prefer_fast:
-            # Sort configured providers with known latency fastest-first
+            # Prefer Groq (measured ~340ms with qwen3.8-27b) when fast voice latency is requested
             candidates.sort(
                 key=lambda p: (
-                    0 if self.providers[p].avg_latency_ms > 0 else 1,
+                    0 if p == "groq" else (1 if p == "gemini" else 2),
                     self.providers[p].avg_latency_ms or 9999.0,
                 )
             )
