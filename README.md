@@ -1,152 +1,229 @@
-# AIVO AI — Autonomous Intelligent Virtual Operator
+<div align="center">
+
+# AIVO AI
+
+### Autonomous Intelligent Virtual Operator
 
 **Think. Speak. Done.**
 
-AIVO AI is a free-first, local-first, modular autonomous Windows AI assistant built around a minimal **Orb-Only desktop interface**, full-duplex multilingual voice interaction (**English, Hindi, Hinglish, and Marathi**), multi-agent task orchestration, safe Windows desktop control, and autonomous full-stack development.
+A local-first, free-first autonomous Windows AI operator combining **full-duplex multilingual voice**, **RTX 2050 GPU-accelerated speech recognition**, **multi-agent task supervision**, **safe Windows desktop automation**, and an **autonomous full-stack developer engine** — all inside a minimal **Orb-Only desktop interface**.
+
+[![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![React](https://img.shields.io/badge/UI-React%20%2B%20Vite%20%2B%20TS-61DAFB?logo=react&logoColor=black)](https://react.dev/)
+[![LiveKit](https://img.shields.io/badge/Audio-LiveKit%20WebRTC-FF5A5F)](https://livekit.io/)
+[![CUDA](https://img.shields.io/badge/Whisper-RTX%202050%20CUDA-76B900?logo=nvidia&logoColor=white)](https://developer.nvidia.com/cuda-toolkit)
+[![Tests](https://img.shields.io/badge/Pytest-46%20passed-22C55E)](#verified-benchmarks)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
+
+[Quick Start](#quick-start) • [Architecture](#architecture) • [Voice Pipeline](#voice-pipeline) • [Autonomous Engines](#autonomous-engines) • [Benchmarks](#verified-benchmarks) • [Security](#security--storage-safety)
+
+</div>
 
 ---
 
-## Key Capabilities
+## Why AIVO AI?
 
-### 1. Real-Time Multilingual Voice Pipeline
-- **Full-duplex listening & instant barge-in** (`<15 ms` hardware stream abort, stale LLM reply drop guard, 1-ahead sentence prefetch).
-- **STT (Speech-to-Text):** Groq `whisper-large-v3-turbo` with automatic cooldown fallback to local **`faster-whisper` (`base`)** — **RTX 2050 CUDA (`float16`)** accelerated when cuBLAS is installed, with automatic CPU (`int8`) fallback.
-- **Language & VAD:** Quiet-mic auto-gain, 600 ms turn-taking endpointing, `en`/`hi`/`mr` language guard against foreign-language hallucinations, and self-echo rejection.
-- **Consistent Indian Male Voice Routing:**
-  - **Primary:** Gemini Live 1 Native Audio (`Charon`, Indian male, 24 kHz PCM) with quota cooldown.
-  - **Per-language fallback** (configurable in Settings → Voice & Audio):
-    - **English (`en`)** → `en-IN-PrabhatNeural`
-    - **Hindi (`hi`) & Hinglish (`hinglish`)** → `hi-IN-MadhurNeural`
-    - **Marathi (`mr`)** → `mr-IN-ManoharNeural`
-  - Includes local A/B `.mp3` sample playback inside Settings so you can compare voices directly.
-- **LiveKit Bridge:** Bidirectional room transport with published mic & TTS audio tracks and clean task teardown.
+Most desktop assistants stop at chatbots or brittle single-command scripts. **AIVO AI** is engineered as a modular Windows operating layer that can:
 
-### 2. Multi-Turn Voice-Developer Conversation
-- Bounded 12-turn short-term conversation context preserved across provider fallback (**Gemini → Groq → OpenRouter → Ollama**).
-- Distinguishes **conversation / questions**, **control**, **commands**, and **approval-required** actions.
-- Spoken-friendly coding/debugging guidance (no raw markdown, braces, or emojis read aloud) with persistent language switching across follow-ups.
-
-### 3. Autonomous Execution Engines
-- **Phase G.1 — Autonomous Full-Stack Engine:** Multi-file React + Vite + TypeScript + Node/Express + SQLite project generation, dependency install, build, API & Playwright Chromium E2E verification, Visual QA, and source-level self-correction.
-- **Phase G.2 — Universal Windows Desktop Control:** Accessibility/UI Automation-first control with DPI scaling, foreground window verification, workspace sandboxing, OCR fallback, and SQLite task persistence.
-- **Phase G.3 — Multi-Agent Supervisor Workforce:** DAG dependency scheduler, specialist agents (Research, Developer, Desktop Operator, Tester, Reviewer), exclusive `desktop_ui` locks, bounded retries, and approval gates.
-- **Workspace Drawer:** Accessible from the Orb UI without cluttering the primary voice screen.
-
-### 4. Security & Resource Protection
-- **Windows Credential Manager** stores API keys securely (never hardcoded or committed).
-- **Guardian & VoiceLock:** Fail-closed authorization hooks, risk-tiered confirmation gates, audit logging with secret redaction, and Emergency Stop.
-- **Storage Guard:** Protects low-space `C:` drives (`min_c_gb=5.0` default); routes caches, models, temp files, and generated projects to `D:`.
+- **Listen and talk naturally** across **English, Hindi, Hinglish, and Marathi** with instant hardware barge-in (`0.03–10.48 ms`).
+- **Switch providers automatically** when rate limits or quotas hit (**Gemini → Groq → OpenRouter → Ollama**) while preserving multi-turn conversation context.
+- **Act on Windows safely** — launching and verifying real applications, managing files on approved drives, automating Chromium with Playwright, and gating risky actions behind user confirmation.
+- **Plan, build, test, and repair software** through its multi-file full-stack generator, automated Visual QA, and multi-agent supervisor.
+- **Stay out of your way** with a clean **Orb-Only UI**; advanced tooling lives inside the collapsible **Workspace Drawer** and **Settings**.
 
 ---
 
-## Project Structure
+## Architecture
 
-```text
-apps/
-  desktop/              # React + Vite + TypeScript + Tailwind Orb-Only UI & Settings
-backend/
-  api/                  # FastAPI gateway & WebSocket /ws/events server
-  core/
-    aivo_core/          # Orchestrator, intent routing, tools, confirmations
-    model_router/       # Gemini / Groq / OpenRouter / Ollama fallback router
-  database/             # Async SQLite persistence & voice_preferences.json
-  engines/
-    aivo_voice/         # Full-duplex voice, CUDA Whisper, LiveKit, Edge TTS
-    aivo_operator/      # Windows operator
-    aivo_vision/        # Screen capture & OCR
-    browser/            # Playwright Chromium automation
-    cognitive/          # Task planner
-    connect/            # Remote companion APIs
-    desktop/            # Phase G.2 Windows control & policy
-    developer/          # Structured-policy CLI controller
-    fullstack/          # Phase G.1 full-stack generator & runner
-    memory/             # Project memory & knowledge graph
-    productivity/       # Document discovery & PDF extraction
-    system_control/     # Native Windows APIs & metrics
-    visual_qa/          # Automated multi-viewport Visual QA
-    workforce/          # Phase G.3 multi-agent supervisor & skill factory
-  security/             # Credentials, Guardian, policy, VoiceLock, DPAPI storage guard
-docs/                   # Architecture, roadmap, benchmarks, open-source registry
-tests/                  # Pytest unit & integration suites
+```mermaid
+flowchart LR
+    User["User (Mic / Speaker)"] --> Voice["AivoVoice (VAD, Auto-Gain, Barge-In)"]
+    Voice <--> LK["LiveKit WebRTC Bridge"]
+    Voice --> STT["STT: Groq Whisper -> CUDA faster-whisper"]
+    STT --> Core["AivoCore Orchestrator (Language + Intent + Context)"]
+    Core --> Router["ModelRouter (Gemini / Groq / OpenRouter / Ollama)"]
+    Core --> Tools["Fast-Path Native Tools & Confirm Gates"]
+    Core --> G1["Phase G.1 Full-Stack Engine"]
+    Core --> G2["Phase G.2 Windows Desktop Control"]
+    Core --> G3["Phase G.3 Multi-Agent Supervisor"]
+    Core --> TTS["TTS: Gemini Live Charon -> Indian Male Edge Voices"]
+    TTS --> Voice
+    Core <--> DB[("SQLite + Voice Prefs + Memory")]
+    Core <--> WS["FastAPI + WebSocket /ws/events"]
+    WS <--> UI["React + Vite WebGL Orb UI"]
 ```
 
 ---
 
-## Quick Start (Windows Development)
+## Voice Pipeline
+
+| Stage | Primary | Fallback | Highlights |
+| --- | --- | --- | --- |
+| **Transport** | LiveKit Cloud WebRTC | Direct local audio | Bidirectional mic & TTS tracks, clean task teardown |
+| **VAD / Capture** | `sounddevice` (16 kHz mono) | Auto-reconnect | Quiet-mic noise floor (`0.001`), auto-gain up to `10×`, `600 ms` turn endpointing |
+| **STT** | Groq `whisper-large-v3-turbo` | Local `faster-whisper` (`base`) | **RTX 2050 CUDA (`float16`)** with CPU (`int8`) fallback; `en`/`hi`/`mr` language guard |
+| **Conversation** | Multi-turn `AivoCore` | Same 12-turn history | Voice-developer persona, spoken-friendly answers, zero mid-word cut-offs |
+| **TTS** | Gemini Live 1 (`Charon`, male) | Per-language Indian male Edge TTS | `300 s` quota cooldown, 1-ahead sentence prefetch, single-pass PyAV MP3 decode |
+| **Interruption** | Hardware stream abort | Generation ID invalidation | Drains playback queue, cancels prefetch, drops stale in-flight LLM replies |
+
+### Consistent Indian Male Voice Routing
+Configured and previewable directly inside **Settings → Voice & Audio** (persisted to `backend/database/voice_preferences.json`):
+
+| Language | Default Fallback Voice | Local A/B Sample |
+| --- | --- | --- |
+| English (`en`) | `en-IN-PrabhatNeural` | `en-IN-PrabhatNeural_english.mp3` |
+| Hindi (`hi`) | `hi-IN-MadhurNeural` | `hi-IN-MadhurNeural_hindi.mp3` |
+| Hinglish (`hinglish`) | `hi-IN-MadhurNeural` | `hi-IN-MadhurNeural_hinglish.mp3` |
+| Marathi (`mr`) | `mr-IN-ManoharNeural` | `mr-IN-ManoharNeural_marathi.mp3` |
+
+---
+
+## Autonomous Engines
+
+| Module | Path | Capabilities |
+| --- | --- | --- |
+| **Phase G.1 — Full-Stack Engine** | `backend/engines/fullstack/` | Multi-file React + Vite + TS + Node/Express + SQLite generation, auth/CRUD validation, source-level self-correction, clean rebuilds |
+| **Phase G.2 — Windows Operator** | `backend/engines/desktop/` | Accessibility/UI Automation-first control, DPI scaling, foreground-window verification, OCR fallback, SQLite action persistence |
+| **Phase G.3 — Multi-Agent Workforce** | `backend/engines/workforce/` | DAG dependency scheduler, specialist agents (Research, Developer, Desktop, Tester, Reviewer), exclusive `desktop_ui` locks, bounded retries |
+| **Visual QA & Browser** | `backend/engines/visual_qa/`, `browser/` | Playwright Chromium E2E, desktop/tablet/mobile viewport checks, console/network error tracking |
+| **Cognitive & Memory** | `backend/engines/cognitive/`, `memory/` | Intent decomposition, bounded replanning, SQLite project memory, knowledge edges, reflections |
+| **Developer CLI Controller** | `backend/engines/developer/` | Structured per-binary subcommand allowlist, shell metacharacter blocking, workspace isolation |
+| **Documents & Productivity** | `backend/engines/productivity/` | Local document discovery, native PDF text extraction (`pypdf`), safe note creation |
+
+---
+
+## Quick Start
 
 ### Prerequisites
-- Windows 10/11 (PowerShell)
-- Python **3.12+**
-- Node.js **20+** & npm
-- Optional: NVIDIA GPU + minimal `nvidia-cublas-cu12` / `nvidia-cuda-runtime-cu12` wheels for CUDA-accelerated `faster-whisper`
+- **OS:** Windows 10 / 11 (PowerShell)
+- **Python:** `3.12+`
+- **Node.js:** `20+` and `npm`
+- **Optional GPU acceleration:** NVIDIA GPU with minimal official `nvidia-cublas-cu12` and `nvidia-cuda-runtime-cu12` wheels installed inside `.venv` (avoids the full CUDA Toolkit)
 
-### 1. Backend Setup
+### 1. Clone & Set Up Backend
 ```powershell
+git clone https://github.com/Arunsanap99/AIVO-AI.git
+cd AIVO-AI
+
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -e .
 ```
-Copy `.env.example` to `.env` if needed, or store API keys securely via **Settings → AI Providers** (saved in Windows Credential Manager):
-- `gemini` (Gemini Live / `gemini-3.5-flash-lite`)
-- `groq` (`whisper-large-v3-turbo` STT + `qwen/qwen3.8-27b` fast chat)
-- `openrouter` (free-tier fallback)
-- `livekit_url`, `livekit_api_key`, `livekit_api_secret`
 
-Start the FastAPI gateway:
+*(Optional)* Enable RTX 2050 CUDA acceleration for `faster-whisper` without installing the full CUDA Toolkit:
+```powershell
+pip install --no-deps --no-cache-dir nvidia-cublas-cu12 nvidia-cuda-runtime-cu12
+```
+
+### 2. Configure API Keys
+Copy `.env.example` to `.env` if needed, or add keys inside the running UI (**Settings → AI Providers**), which stores secrets in **Windows Credential Manager**:
+
+| Key | Purpose |
+| --- | --- |
+| `gemini` | Gemini Live (`Charon` voice) & `gemini-3.5-flash-lite` |
+| `groq` | `whisper-large-v3-turbo` STT & `qwen/qwen3.8-27b` fast chat |
+| `openrouter` | Free-tier LLM fallback |
+| `livekit_url` / `livekit_api_key` / `livekit_api_secret` | Real-time bidirectional WebRTC audio |
+
+### 3. Run Backend & Desktop Orb UI
+
+**Terminal 1 — FastAPI Backend (`:8765`):**
 ```powershell
 .\.venv\Scripts\uvicorn.exe backend.api.main:app --host 127.0.0.1 --port 8765
 ```
 
-### 2. Desktop Orb UI
+**Terminal 2 — React + Vite Orb UI (`:5173`):**
 ```powershell
 cd apps\desktop
 npm install
 npm run dev -- --host 127.0.0.1 --port 5173
 ```
-Open `http://127.0.0.1:5173/` in Chrome. Keep **one** tab open to avoid duplicate WebGL/polling load.
 
-### 3. Run Tests
+Open **`http://127.0.0.1:5173/`** in Chrome. Keep **one** tab open to avoid duplicate WebGL and polling load.
+
+### 4. Run Tests & Production Build
 ```powershell
+# Full backend regression suite (uses tests/conftest.py for deterministic isolation)
 .\.venv\Scripts\pytest.exe -q
-```
-Production frontend build:
-```powershell
+
+# Desktop UI production build
 cd apps\desktop
 npm run build
 ```
 
 ---
 
-## Measured Benchmarks (Reference Hardware: i5-12450H, 16 GB RAM, RTX 2050 4 GB)
+## Verified Benchmarks
 
-| Component | Measured Result |
-| --- | --- |
-| `pytest` full suite | **`46 passed in 18.56s`** (`EXIT=0`) |
-| RTX 2050 CUDA `faster-whisper base` (`float16`, Hindi `8.86 s`) | **`879.9 ms`** warm (`4.5×` faster than CPU `3,975.2 ms`, **`305 MiB / 4,096 MiB`** VRAM) |
-| Hardware barge-in interrupt | **`0.03 – 10.48 ms`** |
-| Fast-path Windows command (`Notepad kholo`) | **`1,616.9 ms`** (real `notepad.exe` verified) |
-| Workspace / note / task commands | **`27 – 336 ms`** |
-| Edge TTS warm `first_mp3` p50 (`en` / `hi` / `hinglish` / `mr`) | **`1,062 ms` / `982 ms` / `1,221 ms` / `982 ms`** |
-| Edge TTS PyAV decode p50 | **`9.8 – 16.9 ms`** |
+Measured on reference hardware: **Intel i5-12450H • 16 GB RAM • NVIDIA RTX 2050 (4 GB VRAM) • Windows 11**.
+
+| Metric | Measured Result | Notes |
+| --- | ---: | --- |
+| Full `pytest` suite | **`46 passed / 18.56 s`** | Exit code `0`, deterministic `TestClient` isolation |
+| `faster-whisper base` load (CUDA vs CPU) | **`4,000 ms`** vs `8,748 ms` | **2.2×** faster on RTX 2050 (`float16` vs `int8`) |
+| `faster-whisper base` Hindi `8.86 s` warm | **`879.9 ms`** vs `3,975.2 ms` | **4.5×** faster (`305 MiB / 4,096 MiB` VRAM) |
+| Hardware barge-in interrupt | **`0.03 – 10.48 ms`** | Immediate stream abort + queue drain |
+| Fast-path Windows command (`Notepad kholo`) | **`1,616.9 ms`** | Real `notepad.exe` PID verified |
+| Workspace / note / task commands | **`27 – 336 ms`** | Direct native execution |
+| Edge TTS warm `first_mp3` p50 (`en`/`hi`/`hinglish`/`mr`) | **`1,062 / 982 / 1,221 / 982 ms`** | PyAV decode p50: **`9.8 – 16.9 ms`** |
+| Desktop UI production build | **`268.4 kB`** JS (`81.6 kB` gzip) | Zero TypeScript errors |
 
 ---
 
-## Current Known Limitations
-- **Physical microphone / speaker human verification:** Requires raising/unmuting the Windows microphone level on quiet Intel SST arrays and speaking directly to the Orb for final acceptance.
-- **Provider quotas:** Gemini Live free-tier daily quota (`1011`) and intermittent Groq `429` limits trigger automatic cooldown fallback to local `faster-whisper`, Gemini text, and Indian male Edge TTS voices.
-- **Groq Orpheus TTS:** Disabled unless explicitly authorized via `AIVO_ENABLE_GROQ_ORPHEUS=true`.
-- **Desktop installer packaging (Tauri/MSI):** Deferred when system drive `C:` has `< 5 GB` free space.
+## Security & Storage Safety
+
+- **Zero secrets in Git:** `.env`, `*.key`, `*.pem`, SQLite databases (`*.db`, `*.db-shm`, `*.db-wal`), models, caches, and build artifacts are excluded via [.gitignore](.gitignore).
+- **Credential Manager:** Provider API keys are read from Windows Credential Manager via `backend/security/credentials.py`.
+- **Fail-closed authorization:** Guardian, VoiceLock hooks, risk-tiered confirmation gates, audit logging with secret redaction, and a global **Emergency Stop** protect every execution path.
+- **Structured CLI policy:** Allowlists approved binaries/subcommands, blocks shell metacharacters and path traversal, and wraps external output as untrusted data.
+- **Low-disk protection:** `storage_guard.py` enforces a **`5.0 GB`** minimum free-space threshold on `C:` by default and directs caches, models, temp files, and generated projects to `D:`.
+
+---
+
+## Project Structure
+
+```text
+AIVO-AI/
+├── apps/desktop/              # React + Vite + TypeScript Orb-Only UI, Settings & Workspace Drawer
+├── backend/
+│   ├── api/main.py            # FastAPI REST + WebSocket IPC gateway
+│   ├── core/
+│   │   ├── aivo_core/         # Orchestrator, language/intent routing, tools & confirmation gates
+│   │   └── model_router/      # Gemini / Groq / OpenRouter / Ollama fallback router
+│   ├── database/              # Async SQLite layer & voice_preferences.json
+│   ├── engines/               # Voice, Operator, Vision, Browser, Full-Stack, Desktop, Workforce, Memory
+│   └── security/              # Credentials, Guardian, policy, VoiceLock, DPAPI storage guard
+├── docs/                      # Architecture, roadmap, benchmarks, open-source registry
+├── scripts/                   # Benchmark & verification helpers
+├── tests/                     # 46 pytest unit & integration tests
+└── third_party_licenses/      # Open-source notices
+```
+
+---
+
+## Known Limitations (Honest Status)
+
+- **Physical microphone / speaker human verification:** Automated backend, API, WebSocket, LiveKit, and speaker checks pass; final live human speech and interruption verification requires raising/unmuting the Windows microphone level on quiet Intel SST arrays (`rms ≈ 0.00004` at idle) and speaking to the Orb directly.
+- **External free-tier quotas:** Gemini Live free-tier daily quota (`1011`) and intermittent Groq `429` limits trigger automatic cooldown fallback to local CUDA `faster-whisper`, Gemini text, and Indian male Edge TTS voices.
+- **Optional Groq Orpheus TTS:** Gated behind `AIVO_ENABLE_GROQ_ORPHEUS=true` until account terms are accepted.
+- **Desktop installer packaging (Tauri/MSI):** Deferred while system drive `C:` has `< 5 GB` free space.
 
 ---
 
 ## Documentation
-- [Architecture](docs/ARCHITECTURE.md)
-- [Development State](docs/DEVELOPMENT_STATE.md)
-- [Implementation Roadmap](docs/IMPLEMENTATION_ROADMAP.md)
-- [Benchmarks](docs/BENCHMARKS.md)
-- [Open-Source Registry](docs/OPEN_SOURCE_REGISTRY.md)
-- [Security Model](docs/SECURITY_MODEL.md)
-- [Project Status](docs/PROJECT_STATUS.md)
+
+| Document | Description |
+| --- | --- |
+| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | System layers, IPC, and execution flow |
+| [DEVELOPMENT_STATE.md](docs/DEVELOPMENT_STATE.md) | Verified phase-by-phase progress |
+| [IMPLEMENTATION_ROADMAP.md](docs/IMPLEMENTATION_ROADMAP.md) | Roadmap & remaining commercial milestones |
+| [BENCHMARKS.md](docs/BENCHMARKS.md) | Detailed latency & E2E verification evidence |
+| [OPEN_SOURCE_REGISTRY.md](docs/OPEN_SOURCE_REGISTRY.md) | Evaluated dependencies & license audit |
+| [SECURITY_MODEL.md](docs/SECURITY_MODEL.md) | Permissions, sandboxing, and threat model |
+| [PROJECT_STATUS.md](docs/PROJECT_STATUS.md) | Current release readiness summary |
+| [THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md) | Third-party attribution & licenses |
 
 ## License
-See [LICENSE](LICENSE) and [docs/THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md).
+
+Licensed under the terms in [LICENSE](LICENSE). See [docs/THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md) for third-party notices.
