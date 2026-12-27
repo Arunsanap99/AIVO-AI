@@ -16,6 +16,8 @@ venv/
 
 # Databases & Logs
 *.db
+*.db-shm
+*.db-wal
 *.sqlite
 *.sqlite3
 logs/
@@ -30,6 +32,7 @@ models/*
 node_modules/
 apps/desktop/dist/
 apps/desktop/src-tauri/target/
+*.tsbuildinfo
 
 # OS
 Thumbs.db
